@@ -28,6 +28,7 @@ if sys.platform == "darwin":
     os.environ.setdefault("PYGLET_SHADOW_WINDOW", "0")
 elif sys.platform.startswith("linux") and not os.environ.get("DISPLAY"):
     os.environ.setdefault("PYGLET_HEADLESS", "1")
+    os.environ.setdefault("PYOPENGL_PLATFORM", "egl")
 
 import numpy as np
 import torch
@@ -84,13 +85,21 @@ THESIS_CONDITIONS = {
 }
 
 
+def _default_device():
+    if torch.cuda.is_available():
+        return "cuda"
+    if torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--output-dir", type=Path, default=Path("place_cells_run"))
-    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    parser.add_argument("--workers", type=int, default=min(8, os.cpu_count()))
+    parser.add_argument("--device", default=_default_device())
+    parser.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 1))
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--episodes", type=int, default=8192)
     parser.add_argument("--episode-length", type=int, default=2048)
@@ -128,7 +137,15 @@ def parse_args(argv=None):
     parser.add_argument("--condition", choices=THESIS_CONDITIONS, default="baseline")
     parser.add_argument("--smoke", action="store_true", help="shrink everything to about a minute")
     chosen = parser.parse_args(argv)
-    presets = {**(SMOKE if chosen.smoke else {}), **THESIS_CONDITIONS[chosen.condition]}
+    condition_presets = THESIS_CONDITIONS[chosen.condition]
+    if chosen.smoke:
+        smoke_presets = {
+            key: min(value, condition_presets[key]) if key in condition_presets else value
+            for key, value in SMOKE.items()
+        }
+        presets = {**condition_presets, **smoke_presets}
+    else:
+        presets = dict(condition_presets)
     args = parser.parse_args(argv, namespace=argparse.Namespace(**presets))
     args.device = torch.device(args.device)
     return args
@@ -347,8 +364,9 @@ def reconstruction_error(autoencoder, frames):
 def vision_frames(args, episode_ids):
     frames = []
     for index, episode in enumerate(episode_ids):
-        rgb = np.load(episode_path(args, episode))["rgb"]
-        steps = np.random.default_rng(index).choice(
+        with np.load(episode_path(args, episode)) as loaded:
+            rgb = loaded["rgb"]
+        steps = np.random.default_rng(args.seed + index).choice(
             len(rgb), args.frames_per_episode, replace=False
         )
         frames.append(rgb[np.sort(steps)])
@@ -384,9 +402,13 @@ def encode_dataset(args, autoencoder):
     data = {"visual_latent": [], "actions": [], "self_motion": [], "position": []}
     with torch.inference_mode():
         for episode in range(args.episodes):
-            arrays = dict(np.load(episode_path(args, episode)))
-            visual_latent = autoencoder.encode(as_frames(arrays["rgb"], args.device))
-            arrays["visual_latent"] = visual_latent.cpu().numpy()
+            with np.load(episode_path(args, episode)) as loaded:
+                arrays = dict(loaded)
+            latents = [
+                autoencoder.encode(as_frames(frames, args.device)).cpu()
+                for frames in chunks(arrays["rgb"], args.vision_batch_size)
+            ]
+            arrays["visual_latent"] = torch.cat(latents).numpy()
             for key, values in data.items():
                 values.append(arrays[key])
     return {key: np.stack(values) for key, values in data.items()}
@@ -398,7 +420,10 @@ RECURRENT_CELLS = {"lstm": nn.LSTM, "gru": nn.GRU}
 
 
 def competition(pre_competition, winners):
-    winning = pre_competition.topk(winners, dim=-1).indices
+    k = min(int(winners), pre_competition.shape[-1])
+    if k >= pre_competition.shape[-1]:
+        return pre_competition
+    winning = pre_competition.topk(k, dim=-1).indices
     mask = torch.zeros_like(pre_competition, dtype=torch.bool).scatter_(-1, winning, True)
     return torch.where(mask, pre_competition, torch.zeros_like(pre_competition))
 
@@ -501,10 +526,19 @@ def compute_losses(place_code, predicted_code, target_code, args):
 
 
 def build_optimizer(model, args):
-    no_decay = [module.bias for module in model.modules() if isinstance(module, nn.Linear)]
-    no_decay += [module.weight for module in model.modules() if isinstance(module, nn.Embedding)]
-    skipped = {id(parameter) for parameter in no_decay}
-    decay = [parameter for parameter in model.parameters() if id(parameter) not in skipped]
+    embedding_ids = {
+        id(parameter)
+        for module in model.modules()
+        if isinstance(module, nn.Embedding)
+        for parameter in module.parameters(recurse=False)
+    }
+    decay, no_decay = [], []
+    for name, parameter in model.named_parameters():
+        leaf = name.rsplit(".", 1)[-1]
+        if id(parameter) in embedding_ids or leaf == "bias" or leaf.startswith("bias_"):
+            no_decay.append(parameter)
+        else:
+            decay.append(parameter)
     groups = [
         {"params": decay, "weight_decay": args.weight_decay},
         {"params": no_decay, "weight_decay": 0.0},
@@ -555,11 +589,12 @@ SPATIAL_BINS = 60
 def place_codes(model, data, episode_ids, device):
     model.eval()
     with torch.inference_mode():
-        latents = [
-            torch.as_tensor(data["visual_latent"][ids], device=device)
-            for ids in chunks(episode_ids, 8)
-        ]
-        return torch.cat([model["encoder"](latent).cpu() for latent in latents]).numpy()
+        return torch.cat(
+            [
+                model["encoder"](torch.as_tensor(data["visual_latent"][ids], device=device)).cpu()
+                for ids in chunks(episode_ids, 8)
+            ]
+        ).numpy()
 
 
 def arena_edges():
@@ -597,35 +632,53 @@ def skaggs_information(activity, occupancy):
     return np.where(active, information, 0.0), rate_maps
 
 
-def rate_maps_and_spatial_information(codes, position, shuffles, seed=0):
+def rate_maps_and_spatial_information(codes, position, shuffles, seed=0, unit_chunk=64):
     positive = np.maximum(codes, 0.0)
     episodes, steps, units = positive.shape
     bins = SPATIAL_BINS * SPATIAL_BINS
     step_bins = spatial_bins(position)
     visits = np.bincount(step_bins.ravel(), minlength=bins).reshape(SPATIAL_BINS, SPATIAL_BINS)
     occupancy = smooth(visits.astype(np.float64))
-    episode, step, unit = np.nonzero(positive)
-    values = positive[episode, step, unit]
-
-    def information(shifts):
-        shifted_bins = step_bins[episode, (step + shifts[episode]) % steps]
-        activity = np.bincount(unit * bins + shifted_bins, values, units * bins)
-        activity = smooth(activity.reshape(units, SPATIAL_BINS, SPATIAL_BINS))
-        return skaggs_information(activity, occupancy)
-
-    observed, rate_maps = information(np.zeros(episodes, dtype=np.int64))
     rng = np.random.default_rng(seed)
     minimum_shift = max(1, int(steps * 0.05))
-    null = []
-    for _ in range(shuffles):
-        shifts = [rng.integers(minimum_shift, steps - minimum_shift + 1) for _ in range(episodes)]
-        null.append(information(np.array(shifts))[0])
+    all_shifts = np.array(
+        [
+            [rng.integers(minimum_shift, steps - minimum_shift + 1) for _ in range(episodes)]
+            for _ in range(shuffles)
+        ],
+        dtype=np.int64,
+    )
+    zero_shifts = np.zeros(episodes, dtype=np.int64)
+    rate_maps = np.empty((units, SPATIAL_BINS, SPATIAL_BINS), dtype=np.float32)
+    observed = np.empty(units, dtype=np.float64)
+    above_null = np.empty(units, dtype=np.float64)
+    for start in range(0, units, unit_chunk):
+        stop = min(start + unit_chunk, units)
+        block = positive[:, :, start:stop]
+        block_units = stop - start
+        episode, step, unit = np.nonzero(block)
+        values = block[episode, step, unit]
+
+        def information(shifts, ep=episode, st=step, un=unit, val=values, count=block_units):
+            shifted_bins = step_bins[ep, (st + shifts[ep]) % steps]
+            activity = np.bincount(un * bins + shifted_bins, val, count * bins)
+            activity = smooth(activity.reshape(count, SPATIAL_BINS, SPATIAL_BINS))
+            return skaggs_information(activity, occupancy)
+
+        block_observed, block_maps = information(zero_shifts)
+        rate_maps[start:stop] = block_maps.astype(np.float32)
+        observed[start:stop] = block_observed
+        if shuffles > 0:
+            null = np.stack([information(shifts)[0] for shifts in all_shifts], axis=0)
+            above_null[start:stop] = np.maximum(block_observed - np.percentile(null, 95, 0), 0.0)
+        else:
+            above_null[start:stop] = block_observed
     return {
-        "rate_maps": rate_maps.astype(np.float32),
+        "rate_maps": rate_maps,
         "visits": visits,
         "occupancy": occupancy,
         "spatial_information": observed,
-        "spatial_information_above_null": np.maximum(observed - np.percentile(null, 95, 0), 0.0),
+        "spatial_information_above_null": above_null,
     }
 
 
@@ -699,19 +752,24 @@ def save_rate_map_grid(path, units, columns, tile_inches, fontsize, measures, si
 
 def save_activity_figure(output_dir, episode, code, position, rate_maps, walls):
     active_units = np.flatnonzero(np.any(code != 0, axis=0))
-    peak_row = np.nanargmax(rate_maps.reshape(len(rate_maps), -1), axis=1) // SPATIAL_BINS
-    order = active_units[np.argsort(peak_row[active_units], kind="stable")]
-    z_edges = arena_edges()[1]
-    peak_z = (z_edges[:-1] + z_edges[1:])[peak_row[order]] / 2
     figure = Figure(figsize=(12, 7), layout="constrained")
     axes = figure.subplot_mosaic(
         [["raster", "floor"], ["position", "floor"]], width_ratios=[4, 1], height_ratios=[3, 1]
     )
-    raster = (code[:, order] != 0).T
-    extent = (0, len(code), -0.5, len(order) - 0.5)
-    axes["raster"].imshow(raster, aspect="auto", origin="lower", extent=extent, cmap="Greys")
-    ticks = np.linspace(0, len(order) - 1, 6).round().astype(int)
-    axes["raster"].set_yticks(ticks, [f"{peak_z[tick]:.0f}" for tick in ticks])
+    if active_units.size > 0:
+        flat_maps = np.where(np.isfinite(rate_maps), rate_maps, -np.inf).reshape(len(rate_maps), -1)
+        peak_row = np.argmax(flat_maps, axis=1) // SPATIAL_BINS
+        order = active_units[np.argsort(peak_row[active_units], kind="stable")]
+        z_edges = arena_edges()[1]
+        peak_z = (z_edges[:-1] + z_edges[1:])[peak_row[order]] / 2
+        raster = (code[:, order] != 0).T
+        extent = (0, len(code), -0.5, len(order) - 0.5)
+        axes["raster"].imshow(raster, aspect="auto", origin="lower", extent=extent, cmap="Greys")
+        ticks = np.unique(np.linspace(0, len(order) - 1, min(6, len(order))).round().astype(int))
+        axes["raster"].set_yticks(ticks, [f"{peak_z[tick]:.0f}" for tick in ticks])
+    else:
+        axes["raster"].text(0.5, 0.5, "No active units in this episode", ha="center", va="center")
+        axes["raster"].set_yticks([])
     axes["raster"].set(title=f"Active units along test episode {episode}")
     axes["raster"].set(ylabel="units, by north-south position of their rate-map peak")
     axes["position"].plot(position[:, 1], color="black", linewidth=0.8)
