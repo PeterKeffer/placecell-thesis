@@ -1,121 +1,149 @@
 # Learning Spatial Representations via Self-Supervised Learning
 
-This repository holds the code and configurations for the master's thesis of the same name. An
-agent walks at random through a simulated 3D environment. A convolutional autoencoder compresses
-each camera frame to a 64-number latent. A recurrent model reads the sequence of latents and is
-trained to predict its own next code. Its place code then carries position, and many of its units
-behave like place cells. The repository trains every model variant of the thesis, computes the
-measures the thesis reports, and trains the navigation agents that use the frozen codes.
+Code and configurations for the master's thesis of the same name.
+
+An agent walks at random through a simulated 3D environment. A convolutional autoencoder compresses
+each camera frame to a 64-D visual latent, and a recurrent encoder with $k$-winners competition is
+trained to predict its own next code given action and self-motion. Position becomes linearly
+decodable from the resulting code, and individual units develop localized place fields.
+
+> **Start here:** [One-file baseline](#the-whole-model-in-one-file) · [Quickstart](QUICKSTART.md) ·
+> [Install](#install) · [Reproducing the thesis](#reproducing-the-thesis) ·
+> [Cluster guides](#running-on-a-cluster)
+
+```mermaid
+flowchart LR
+    Env["3D Arena (WallGap / Museum)<br/>Random Walk"] --> AE["Conv Autoencoder<br/>64-D Visual Latent"]
+    AE --> Enc["Online Encoder<br/>3-layer LSTM + k-Winners (10/512)"]
+    AE --> EMA["Target Encoder (EMA)<br/>Stop-Gradient Next-Step Code"]
+    Enc -->|"Place Code z_t"| Pred["Predictor (2-layer GRU)<br/>+ Action & Self-Motion"]
+    Pred -->|"Predicted z_{t+1}"| Loss["Cosine Prediction Loss<br/>+ VICReg (Var & Cov)"]
+    EMA -->|"Target z_{t+1}"| Loss
+    Enc -.->|"Frozen Code"| Downstream["Measures, Analysis &<br/>RL Navigation (PPO / DQN)"]
+```
 
 ## The whole model in one file
 
-`minimal/place_cells.py` holds the baseline model and its pipeline in one file, to be read from top
-to bottom: the WallGap environment, the random walk, the autoencoder, the encoder with the
-competition, the predictor, the target encoder, the losses, the training loop and three measures.
-It needs torch, numpy, gymnasium, miniworld 2.1.0 and matplotlib, and not this package.
+Want to read or run the baseline without learning the full package? [`minimal/place_cells.py`](minimal/place_cells.py)
+contains the entire pipeline from top to bottom—WallGap environment, random walk, autoencoder,
+encoder with $k$-winners competition, predictor, EMA target encoder, losses, training loop, and
+core measures. It only needs `torch`, `numpy`, `gymnasium`, `miniworld==2.1.0`, and `matplotlib`.
 
 ```bash
-python minimal/place_cells.py --smoke                  # about a minute on a laptop
-python minimal/place_cells.py --condition winners_5    # a thesis condition at thesis size
+python minimal/place_cells.py --smoke                # ~1 minute on a laptop
+python minimal/place_cells.py --condition winners_5  # thesis condition at full size
 ```
 
-It prints the ridge decoding error of position, the spatial information above the shift null and
-the share of silent units. In `--output-dir` (default `place_cells_run/`) it writes the episodes,
-`rate_maps.png` (the 16 most informative units), `rate_maps_all.png` (all units),
-`activity_episode.png` (the place code along one test episode), `training_curves.png` and
-`rate_maps.npz` (every rate map with occupancy and per-unit measures). The defaults are the values
-of `configs/thesis/baseline.yaml`. `--condition` selects winners_1/5/26/51/128, no_competition,
-the regularizer and weight-decay variants, no_ema, no_prediction, same_step_with_predictor,
-same_step_no_predictor, actions_only, self_motion_only, no_motion_input, the
-encoder_<width>_predictor_<width> and encoder_<cell>_predictor_<cell> variants, code_128,
-code_256, untrained or objects_removed; flags given on the command line override `--condition` and
-`--smoke`. At thesis size it needs a GPU, about 50 GB of disk and 32 GB of memory, and it collects
-episodes in `--workers` processes (default 8). On Linux without a display it renders through EGL;
-on a cluster, source `scripts/slurm/env_miniworld.sh` first for the EGL library paths.
+- **Printed metrics:** linear position decoding RMSE, mean spatial information above the shift
+  null, and fraction of silent units.
+- **Saved outputs (`--output-dir`, default `place_cells_run/`):** `rate_maps.png` (top 16 units),
+  `rate_maps_all.png` (all units), `activity_episode.png` (activity along one test episode),
+  `training_curves.png`, `rate_maps.npz` (rate maps, occupancy, and per-unit measures), and the
+  collected episodes.
+- **Conditions:** `--condition` defaults to `baseline` (`configs/thesis/baseline.yaml`) and
+  supports every single-model WallGap ablation (`winners_1/5/26/51/128`, `no_competition`,
+  regularizer/weight-decay/EMA/prediction/motion/width/cell-type variants, `code_128`, `code_256`,
+  `untrained`, `objects_removed`). Explicit CLI flags override `--condition` and `--smoke`.
+- **Full-size requirements:** one GPU, ~50 GB disk, ~32 GB RAM, and `--workers` processes
+  (default 8). On headless Linux, the script enables EGL automatically; on a cluster, source
+  `scripts/slurm/env_miniworld.sh` first for EGL library paths.
 
 ## Install
 
-Three guides list every command from a fresh clone to the results:
-[your own computer](docs/guide_local.md), [the lab cluster hpc3](docs/guide_hpc3.md) and
-[any other SLURM cluster](docs/guide_slurm.md). [QUICKSTART.md](QUICKSTART.md) says which to pick
-and shows a first run.
+Pick the setup guide for your machine:
+
+| Machine | Guide | Best for |
+|---|---|---|
+| Your own computer (Linux, macOS, or Windows via WSL2) | [docs/guide_local.md](docs/guide_local.md) | Smoke tests, `minimal/place_cells.py`, single conditions |
+| Lab cluster (`hpc3`) | [docs/guide_hpc3.md](docs/guide_hpc3.md) | Full thesis reproduction with spack & `klab` SLURM profile |
+| Any other SLURM cluster | [docs/guide_slurm.md](docs/guide_slurm.md) | Custom site script + launcher profile |
+
+**Recommended (conda via `setup_env.sh`):**
 
 ```bash
-bash scripts/setup_env.sh        # --dry-run prints the steps, --help lists the options
+git clone https://github.com/PeterKeffer/placecell-thesis.git && cd placecell-thesis
+bash scripts/setup_env.sh          # --dry-run previews steps; --site <name> loads cluster tools
 source ~/miniforge3/etc/profile.d/conda.sh && conda activate ~/miniforge3/envs/placecell
 pc doctor
 ```
 
-`setup_env.sh` creates a conda environment with Python 3.12 in `<prefix>/envs/placecell`
-(`--prefix`, default `~/miniforge3`), with PyTorch and JAX builds for the machine (CUDA on Linux GPU
-machines and clusters, MPS or CPU on a Mac), MiniWorld, and this package with the extras `rl`
-(Stable-Baselines3), `jax` (JAX and the JAXenstein simulator at a pinned commit) and `dev` (pytest,
-ruff). Conda installs only Python; pip installs the rest, pinned to the versions in
-`constraints.txt`. It installs Miniforge first if no conda is found. On a cluster that provides
-conda and other tools through spack or modules, `--site <name>` sources
-`scripts/slurm/site/<name>.sh` first and uses the conda it provides; Miniforge is never installed
-then. Temporary files and package caches go to `<prefix>/setup_tmp` and are removed at the end. The
-script ends by printing the line that activates the environment; the second line above is that
-line for the default prefix. `pc doctor` checks Python, the torch and JAX devices, one MiniWorld
-and one museum frame, and write access. By hand:
-`pip install -e ".[rl,jax,dev]" -c constraints.txt` into Python 3.11 or 3.12 (NumPy 1.26 has no
-wheels for 3.13).
+**Or directly with [`uv`](https://docs.astral.sh/uv/) / `pip` (Python 3.11 or 3.12; NumPy 1.26 has no wheels for 3.13):**
 
-MiniWorld, which renders the WallGap environment, needs an OpenGL context: on Linux the NVIDIA EGL
-driver (or a software Mesa build), on macOS a display that is awake. `caffeinate -d -i` does not
-wake a display that is already asleep, so wake it first: `caffeinate -u -t 5`, then
-`caffeinate -d -i pc ...`. JAXenstein renders in JAX and needs no display.
+```bash
+uv venv --python 3.12 && source .venv/bin/activate
+uv pip install -e ".[rl,jax,dev]" -c constraints.txt   # or: pip install -e ".[rl,jax,dev]" -c constraints.txt
+pc doctor
+```
+
+`setup_env.sh` installs Python 3.12 (bootstrapping Miniforge only if no conda is available and
+`--site` is unset), pins all packages to `constraints.txt`, cleans up its temporary cache under
+`<prefix>/setup_tmp`, and prints the exact activation command. `pc doctor` verifies Python,
+PyTorch/JAX devices, one MiniWorld frame, one museum frame, and write access.
+
+> **Rendering notes:** MiniWorld (WallGap) needs an OpenGL context—NVIDIA EGL or software Mesa on
+> Linux, an awake display on macOS (`caffeinate -u -t 5 && caffeinate -d -i pc ...`), or WSL2 on
+> Windows. JAXenstein (museum) renders in JAX and needs no display.
 
 ## Smoke test
 
 ```bash
 pc reproduce --profile local --smoke --only baseline,no_competition,retrofitted_competition
-pc pipeline --config configs/experiment/smoke_museum.yaml   # museum pipeline, no display
+pc pipeline --config configs/experiment/smoke_museum.yaml   # museum pipeline, no display needed
 pytest tests/
 ```
 
-The first line runs the thesis chain at toy size: data, visual encoder, three models (the last
-starts from the second), their stored forward passes and measures, one navigation policy and the
-summaries, in about ten minutes on a laptop. Without `--only` the smoke runs all 154 jobs of the
-plan in about 90 minutes and 1.7 GB on an M-series Mac. Everything goes to `smoke/`, which git ignores.
+The first command runs the full thesis chain at toy size (data, visual encoder, three models,
+stored forward passes, measures, one navigation policy, and summaries) into `smoke/` in ~10
+minutes on a laptop. Running `--smoke` without `--only` exercises all 154 smoke jobs (~90 minutes,
+~1.7 GB on an M-series Mac).
 
 ## How a run works
 
-`pc pipeline --config <config>` runs the stages in order. Each stage writes an immutable artifact
-under `artifacts/` and a run record under `runs/by_id/`. A stage whose inputs and settings match an
-existing artifact reuses it (`policies.artifact_reuse: reuse_if_config_match`), so all WallGap
-conditions share one collected dataset, split and visual encoder, and only the place-cell model is
-trained again. A config sets only what differs from the configs it inherits, and its `name`
-names its runs. `pc inspect-config --config <config>` prints the resolved configuration, and
-`-o key=value` overrides any setting. A key that the schema (`src/placecell_research/config/`)
-does not declare is an error, so a misspelled or outdated setting stops the run before it starts.
-Each stage takes its device from its own section (`vision.device`, `encoding.device`,
-`spatial_model.training.device`, `representation_collection.device`, `evaluation.device`,
-`analysis.device`); `auto` picks CUDA, then MPS, then the CPU.
-
-`--place-tag <name>` gives the trained model a name that later commands accept as `tag:<name>`.
-The commands below tag the seed-42 model of a condition with the condition's name and the other
-seeds as `<condition>_seed1` and `<condition>_seed2`.
+- **Stage caching:** `pc pipeline -c <config>` runs stages in order and writes immutable outputs
+  under `artifacts/` with run records under `runs/by_id/`. Stages whose inputs and config match an
+  existing artifact are reused automatically (`policies.artifact_reuse: reuse_if_config_match`), so
+  all WallGap conditions share one dataset, split, and visual encoder.
+- **Composable, strictly validated configs:** Each file in `configs/thesis/` inherits from
+  `baseline.yaml` (or `museum.yaml`) and overrides only what changes. Unknown keys fail immediately
+  against `src/placecell_research/config/`. Preview any resolved config with
+  `pc inspect-config -c <config>` and override any field with `-o key=value`.
+- **Tags & devices:** `--place-tag <name>` registers a trained model for later `tag:<name>`
+  references. Each stage resolves its own `device` (`auto` picks CUDA → MPS → CPU).
 
 ## Reproducing the thesis
 
 ```bash
-pc reproduce --profile local        # this machine, one job after the other
-pc reproduce --profile hpc3         # the lab cluster, as a SLURM dependency chain
-pc reproduce --profile slurm        # any SLURM cluster (docs/guide_slurm.md)
+pc reproduce --profile local   # run locally, one job at a time
+pc reproduce --profile hpc3    # submit to hpc3 as a SLURM dependency chain
+pc reproduce --profile slurm   # submit to any SLURM cluster (see docs/guide_slurm.md)
 ```
 
-`pc reproduce` builds the whole plan from `configs/thesis/` and `configs/reproduce.yaml`: the three
-data chains (WallGap, museum, objects removed), every condition with the seeds the thesis used
-(42, 1 and 2 where the thesis reports three seeds, 42 otherwise), the retrofitted competition after
-the model without competition, the stored forward pass and `pc measures` of every model, the
-navigation policies after the baseline, and `pc summarize` at the end. `--only`, `--seeds`,
-`--smoke` and `--dry-run` narrow or preview it. Finished jobs are recorded in
-`runs/reproduce/done/` and skipped when the command runs again.
+`pc reproduce` builds the complete dependency graph from `configs/thesis/` and
+`configs/reproduce.yaml`: all three data chains, every model condition across its thesis seeds
+(42, 1, 2 for three-seed rows; 42 otherwise), stored forward passes, `pc measures`, downstream
+navigation policies, and `pc summarize`. Use `--only <names>`, `--seeds <list>`, `--smoke`, or
+`--dry-run` to narrow or preview the plan. Finished steps are recorded in `runs/reproduce/done/`
+and skipped automatically on rerun.
 
-The rest of this section lists the commands the plan runs. Every condition of the thesis has one
-file in `configs/thesis/`. It inherits `configs/thesis/baseline.yaml` (or `museum.yaml`) and sets
-only the keys in which the condition differs. For a condition `C`:
+### Thesis conditions
+
+| Thesis section | Configs (`configs/thesis/*.yaml`) | Seeds / notes |
+|---|---|---|
+| Baseline & untrained | `baseline`, `untrained` | 3 seeds |
+| Prediction target & regularizers | `no_prediction`, `no_ema`, `next_visual_latent_target`, `same_step_no_predictor`, `same_step_with_predictor`, `reconstruction_target`, `variance_regularizer_off`, `covariance_regularizer_off`, `both_regularizers_off` | 3 seeds (1 seed for `next_visual_latent_target`, `reconstruction_target`) |
+| Weight decay | `weight_decay_0`, `weight_decay_1e-6`, `weight_decay_1e-5`, `weight_decay_1e-4`, `both_regularizers_off_no_weight_decay`, `no_prediction_no_weight_decay`, `reconstruction_target_no_weight_decay`, `no_competition_no_weight_decay` | 1 seed (`weight_decay_1e-5` forces a fresh training) |
+| Self-motion & history | `actions_only`, `self_motion_only`, `no_motion_input`, `feedforward_encoder` | 3 seeds (`feedforward_encoder`: 1 seed) |
+| Competition | `winners_1`, `winners_5`, `winners_26`, `winners_51`, `winners_128`, `no_competition`, `l1_0.003`, `l1_0.01`, `l1_0.03` | `baseline` is the 10-winner point; `no_competition` and `l1_0.003` use 3 seeds |
+| Competition after training | `competition_added_after_training`, `retrofitted_competition` | Start from `no_competition` (`retrofitted_competition`: 3 seeds) |
+| Architecture & code width | `encoder_<width>_predictor_<width>` (8 configs), `encoder_gru_predictor_gru`, `encoder_gru_predictor_lstm`, `encoder_lstm_predictor_lstm`, `code_128`, `code_256` | 1 seed (`baseline` is 1,024 / 512) |
+| Objects removed | `objects_removed` | 1 seed; collects its own dataset |
+| Second environment | `museum`, `museum_untrained` | 3 seeds |
+| Navigation | `configs/thesis/navigation/*.yaml` (28 configs) | 3 policy seeds (7, 8, 9); reads `tag:baseline` |
+
+<details>
+<summary><strong>Manual single-condition commands, seeds, dependent models & five-stage decoding</strong></summary>
+
+For a single condition `C` (default training seed 42; collection, split, and visual encoder always keep seed 42):
 
 ```bash
 pc pipeline -c configs/thesis/C.yaml --place-tag C
@@ -123,42 +151,7 @@ pc collect-representations -c configs/thesis/C.yaml -o reuse.place_model_artifac
 pc measures -c configs/thesis/C.yaml -o reuse.place_model_artifact_id=tag:C
 ```
 
-The first command trains, evaluates and analyzes the model. The second stores its forward pass
-over the first 512 episodes of the training, validation and test splits. The third writes
-`measures/<condition>__seed<seed>__<model>.csv` and, beside it, a per-unit table (`_units.csv`)
-and the decoding error at each step of the test episodes (`_within_episode.csv`).
-
-| Thesis part | Configs | Notes |
-|---|---|---|
-| Baseline model; Results, emergence of localized fields, traversals, population code | `baseline.yaml`, `untrained.yaml` | three seeds |
-| Prediction target and regularizers | `no_prediction`, `no_ema`, `next_visual_latent_target`, `same_step_no_predictor`, `same_step_with_predictor`, `reconstruction_target`, `variance_regularizer_off`, `covariance_regularizer_off`, `both_regularizers_off` | three seeds, except next visual latent target and reconstruction target |
-| Weight decay | `weight_decay_0`, `weight_decay_1e-6`, `weight_decay_1e-5`, `weight_decay_1e-4`, `both_regularizers_off_no_weight_decay`, `no_prediction_no_weight_decay`, `reconstruction_target_no_weight_decay`, `no_competition_no_weight_decay` | one seed; `weight_decay_1e-5` trains its own model, see below |
-| Self-motion and history | `actions_only`, `self_motion_only`, `no_motion_input`, `feedforward_encoder` | three seeds, feedforward encoder one |
-| Competition | `winners_1`, `winners_5`, `winners_26`, `winners_51`, `winners_128`, `no_competition`, `l1_0.003`, `l1_0.01`, `l1_0.03` | `no_competition` and `l1_0.003` three seeds; the baseline is the 10-winner point |
-| Competition after training | `competition_added_after_training`, `retrofitted_competition` | need the trained `no_competition` model; retrofitted three seeds, one parent per seed; see below |
-| Encoder and predictor width, cell type, code width | `encoder_<width>_predictor_<width>` (8 files; 1,024 / 512 is the baseline), `encoder_gru_predictor_gru`, `encoder_gru_predictor_lstm`, `encoder_lstm_predictor_lstm`, `code_128`, `code_256` | one seed |
-| Objects removed | `objects_removed` | collects its own dataset |
-| Second environment | `museum`, `museum_untrained` | three seeds |
-| Navigation | `configs/thesis/navigation/` (28 files) | see Navigation |
-
-Tables and the columns that hold their values:
-
-| Thesis table | Measures CSV columns |
-|---|---|
-| Scorecard: decoding and single units (mean ± SD) | `decode_encoder.place_codes_position_ridge_rmse`, `..._ridge_r2`, `..._position_mlp_rmse`, `..._heading_ridge_median_error_degrees`, `silent_fraction`, `information_above_null95_all_units_mean`, `field_area_percent_finite_median`, `_q25`, `_q75` |
-| Single-unit measures of every model | `spatial_information_bits_all_units_mean` and the `*_all_units_zero_filled_median` columns of fields, split-half, traversal response and variance explained |
-| Population measures of every model | `participation_ratio`, `step_trustworthiness`, `step_continuity`, `partial_spearman_euclidean`, `mean_units_per_visited_location` |
-| Decoding at five stages | `decode_<source>_*`, after collecting all five sources (below) |
-| Shuffled-code chance level of decoding | `decode_<source>_position_ridge_shuffled_code_rmse` |
-| Decoding error within an episode | `_within_episode.csv`; `decode_<source>_position_ridge_first_step_rmse` and `_last_512_steps_rmse` (the visual latent with `--inputs`) |
-| Full ablation tables (weight decay, widths, code width, cell types) | the `full_*` columns, `participation_ratio`, `step_trustworthiness` |
-| Responses on single traversals | the `traversal_*` columns |
-| Navigation success | `pc navigation-measures` (below) |
-
-### Seeds
-
-The default training seed is 42. The thesis reports seeds 42, 1 and 2 where the table says n = 3.
-Collection, split and visual encoder keep seed 42 for every run.
+Additional seeds (`1`, `2`) and aggregation across seeds:
 
 ```bash
 pc pipeline -c configs/thesis/C.yaml -o seed.training_seed=1 --place-tag C_seed1
@@ -167,49 +160,57 @@ pc measures -c configs/thesis/C.yaml -o reuse.place_model_artifact_id=tag:C_seed
 pc summarize measures --output measures/summary.csv
 ```
 
-`pc summarize` groups the rows by condition and writes n, mean and sample SD of every column. A
-column is left out for a condition when any of its runs has no value.
+`pc measures` writes `measures/<condition>__seed<seed>__<model>.csv`, plus `_units.csv` (per-unit
+metrics) and `_within_episode.csv` (step-by-step decoding error). `pc summarize` groups by
+condition and writes `n`, mean, and sample SD (omitting columns with missing values).
 
-### Conditions that depend on another model
-
-- `retrofitted_competition` starts from the best checkpoint (lowest validation decoding error) of
-  the trained `no_competition` model (`reuse.place_model_artifact_id: tag:no_competition`,
-  `policies.training_resume: weights_only`), freezes the recurrent encoder, and trains
-  the linear head, the predictor and the embeddings for 128 epochs with 10 winners. Train
-  `no_competition` with `--place-tag no_competition` first. For seed 1:
+**Conditions with special dependencies:**
+- `retrofitted_competition`: loads `best_primary` weights from `tag:no_competition`
+  (`policies.training_resume: weights_only`), freezes the recurrent encoder, and trains the head,
+  predictor, and embeddings for 128 epochs with 10 winners. For seed 1, pass
   `-o seed.training_seed=1 -o reuse.place_model_artifact_id=tag:no_competition_seed1`.
-- `competition_added_after_training` trains nothing. It keeps the 10 largest values of each step
-  of the `no_competition` code at read time (`measures.read_time_top_k: 10`):
-  `pc measures -c configs/thesis/competition_added_after_training.yaml -o reuse.place_model_artifact_id=tag:no_competition`.
-- `weight_decay_1e-5` is the default-value point of the weight-decay series. It has the
-  baseline recipe but trains a model of its own, which the weight-decay rows report. Its config
-  forces a new model and runs only the training,
-  evaluation and analysis stages, so pass the WallGap data:
-  `pc pipeline -c configs/thesis/weight_decay_1e-5.yaml --dataset auto`, which picks
-  the finished data chain that matches the config.
+- `competition_added_after_training`: trains nothing; applies read-time top-10 masking
+  (`measures.read_time_top_k: 10`) to `tag:no_competition` via `pc measures`.
+- `weight_decay_1e-5`: forces a fresh run of the baseline recipe without rerunning data stages—pass
+  `--dataset auto` to `pc pipeline`.
 
-### Decoding inputs and stages
-
-`pc collect-representations` stores only the place code by default. For the table of decoding at
-five stages, collect all five sources; `pc measures` then decodes each of them:
+**Five-stage & input decoding:**
+`pc collect-representations` stores only `encoder.place_codes` by default. Collect all five stages
+for the layer-by-layer decoding table (for `feedforward_encoder`, replace `encoder.hidden_state`
+with `encoder.backbone_output`):
 
 ```bash
 pc collect-representations -c configs/thesis/C.yaml -o reuse.place_model_artifact_id=tag:C \
   -o 'representation_collection.sources=[encoder.hidden_state,encoder.pre_sparsifier,encoder.place_codes,predictor.hidden_state,predictor.place_codes]'
 ```
 
-For the feedforward encoder, use `encoder.backbone_output` in place of `encoder.hidden_state`.
-`pc measures --inputs` also decodes the visual latent and the stack of the current and 15
-preceding latents, from the latents stored with the forward pass.
+Pass `--inputs` to `pc measures` to also decode the visual latent and the 16-frame latent stack.
+
+</details>
+
+<details>
+<summary><strong>Mapping thesis tables to CSV columns</strong></summary>
+
+| Thesis table | Measures CSV columns |
+|---|---|
+| Scorecard: decoding & single units (mean ± SD) | `decode_encoder.place_codes_position_ridge_rmse`, `..._ridge_r2`, `..._position_mlp_rmse`, `..._heading_ridge_median_error_degrees`, `silent_fraction`, `information_above_null95_all_units_mean`, `field_area_percent_finite_median`, `_q25`, `_q75` |
+| Single-unit measures (all models) | `spatial_information_bits_all_units_mean` and `*_all_units_zero_filled_median` (fields, split-half, traversal response, variance explained) |
+| Population measures (all models) | `participation_ratio`, `step_trustworthiness`, `step_continuity`, `partial_spearman_euclidean`, `mean_units_per_visited_location` |
+| Decoding at five stages | `decode_<source>_*` (after collecting all five sources) |
+| Shuffled-code chance decoding | `decode_<source>_position_ridge_shuffled_code_rmse` |
+| Within-episode decoding error | `_within_episode.csv`; `decode_<source>_position_ridge_first_step_rmse`, `_last_512_steps_rmse` |
+| Full ablation tables | `full_*` columns, `participation_ratio`, `step_trustworthiness` |
+| Single-traversal responses | `traversal_*` columns |
+| Navigation success | Output of `pc navigation-measures` |
+
+</details>
 
 ## Navigation
 
-The navigation agents read the frozen baseline model. Train it first with
-`pc pipeline -c configs/thesis/baseline.yaml --place-tag baseline`; the place-code, recurrent-state
-and visual-latent configs refer to `tag:baseline`. One config exists per algorithm (`ppo`, `dqn`
-with 3-step returns), input and goal (`north` at (0, 18), `south` at (18, -22)). Each sets the
-learning rate and the entropy coefficient (PPO) or final exploration rate (DQN) of its input.
-Policy seeds are 7, 8 and 9:
+Downstream PPO and 3-step DQN agents (`configs/thesis/navigation/`, 28 configs across two goals:
+`north` at `(0, 18)` and `south` at `(18, -22)`) read the frozen `baseline` model (`tag:baseline`,
+loaded from `best_primary`; all other measures use `last`). Train `baseline` first, then run with
+policy seeds `7`, `8`, and `9`:
 
 ```bash
 pc downstream-train -c configs/thesis/navigation/ppo_place_code_north.yaml -o seed=7
@@ -217,176 +218,138 @@ pc navigation-measures runs/by_id --epsilon 0.05 --output navigation/policies.cs
 pc summarize navigation/policies.csv --output navigation/summary.csv
 ```
 
-Inputs: `place_code` (the k-winners code, L2-normalized per step), `recurrent_state` (top LSTM
-layer), `visual_latent`, `pixels` (60 x 80 RGB through a CNN trained with the policy),
-`coordinates` (true position / 36), `synthetic_place_cells` and `synthetic_grid_cells` (512 cells
-computed from the true position). Every input is joined with the scaled goal position and the
-sine and cosine of the heading. Episodes last at most 1,024 steps and start anywhere in the four
-rooms. A policy that reaches the goal receives 1 - 0.2 x step / 1,024. The model is loaded from
-its checkpoint with the lowest validation decoding error (`models.place_model_checkpoint:
-best_primary`); all other measures use the last checkpoint.
-
-Given a folder of runs, `pc navigation-measures` takes the newest finished run of every config and
-policy seed. It reads each run's final deterministic evaluation (30 episodes from saved
-start poses), counts failures whose last 64 poses repeat with period one or two, bins the training
-history into 100,000-step bins, and reports the first bin of three in a row with at least 50% and
-80% success. With `--epsilon 0.05` it runs the same starts again, taking a random action on 5% of
-steps.
+- **Inputs (7):** `place_code` (L2-normalized $k$-winners code), `recurrent_state` (top LSTM
+  layer), `visual_latent`, `pixels` (60×80 RGB CNN trained end-to-end), `coordinates` (true
+  position / 36), `synthetic_place_cells`, and `synthetic_grid_cells` (512 analytic units). Every
+  input is concatenated with the scaled goal position and $(\sin\theta, \cos\theta)$.
+- **Task:** Episodes start anywhere in the four rooms, last up to 1,024 steps, and give reward
+  $1 - 0.2 \times \text{step} / 1024$ upon reaching the goal.
+- **Evaluation (`pc navigation-measures`):** Takes the newest finished run per config/seed, scores
+  30 deterministic test starts (plus `--epsilon 0.05` noisy starts), counts period-1/2 absorbing
+  failure loops in the final 64 poses, and computes sample-efficiency milestones (first of 3
+  consecutive 100k-step bins ≥50% and ≥80% success).
 
 ## What the measures compute
 
-`pc measures` reads the stored forward pass of one model and its analysis report.
+| Measure group | Scope | Summary |
+|---|---|---|
+| **Single units** | First 512 test episodes | Rectified 60×60 rate maps, Skaggs information above 999 circular shifts, 4-connected fields, split-half correlation, held-out $R^2$, and traversal hit rate |
+| **Decoding** | 512 train / val / test episodes (step 15+) | Ridge (10 penalties) + 2×128 MLP for position and heading; shift and shuffled-code chance controls; per-step within-episode error |
+| **Similarity** | First 128 test episodes | Cosine similarity vs. Euclidean distance across 8M cross-episode pairs; half-distance overall and for aligned (<45°) vs. opposite (>135°) headings |
+| **Traversals** | All test episodes | Unsmoothed 60×60 field/core traversal hit rates, 8-sector heading preference (even/odd split), and circular-shift null |
+| **Population** | Analysis report (all test episodes) | Participation ratio, trustworthiness/continuity ($k=15$), partial Spearman correlation controlling for path distance, and mean active fields per bin |
+| **Training curves** | Every 8 epochs during training | Validation `xy_decode_rmse`, `participation_ratio`, and `never_selected_fraction` in `logs/stage_train_model.log` |
 
-- Single units, first 512 test episodes: rate maps of the positive part of each unit on 60 x 60
-  bins, Gaussian smoothing sigma 0.3 bins. Skaggs information against 999 within-episode circular
-  shifts (at least 5% of the episode); bits above null is max(information - 95th percentile of
-  the shifts, 0), averaged over all units with silent units as zero. A field is every bin above
-  20% of the peak, counted as 4-connected components; field area is divided by the number of
-  visited bins. Split-half correlation uses the raw signed codes, averaged over the even/odd split
-  and 20 random balanced episode splits. Variance explained is 1 - SS_res / SS_tot of an
-  unsmoothed rate map from even episodes predicting odd episodes, and back. Traversal response is
-  the share of field traversals that reach 30% of the unit's 99.5th-percentile activity, for units
-  with at least 5 traversals.
-- Decoding: ridge regression with train-set scaling and 10 penalties from 1e-6 to 1e3, chosen on
-  512 validation episodes and scored on 512 test episodes; an MLP with two hidden layers of 128
-  units (AdamW, at most 200 epochs, early stopping on validation). Steps 15 to the end of each
-  episode. Heading is decoded as sine and cosine and scored as the median angular error. Chance
-  levels come from the shift control, which rolls the test predictions within each episode, and
-  the shuffled-code control, which fits the same ridge on train and validation rows paired with
-  the targets of random other rows. The within-episode error applies the fitted ridge to every
-  test step from the first and averages the error (RMSE over x and y) over episodes at each step.
-- Similarity: cosine similarity of 8 million pairs from different episodes (first 128 test
-  episodes, every 4th step) against distance; the half-distance is where the mean curve falls to
-  half its value at contact, for all pairs and for pairs whose headings differ by less than 45 or
-  more than 135 degrees.
-- Traversals, all test episodes, from a CPU forward pass: 60 x 60 unsmoothed maps, field 20% and
-  core 50% of the peak, response 30% of the 99.5th percentile of the unit's activity, eight
-  heading sectors with the preferred sector chosen on even episodes and scored on odd ones,
-  999 shifts (`measures.traversal_shifts`; the museum config uses 100).
-- Population, copied from the analysis report of all test episodes: participation ratio on
-  5,000 random steps, trustworthiness and continuity (k = 15) on 4,096 random steps, the partial
-  Spearman correlation of code distance (1 - Pearson) and Euclidean distance controlling for
-  path distance on 20 x 20 bins, and the mean number of units with a field per visited bin.
-- Training curves come from the training log. Every `evaluation.eval_every_n_epochs` epochs (8)
-  the training stage writes a `[validation]` block to `runs/by_id/<run>/logs/stage_train_model.log`
-  with the place-code `xy_decode_rmse`, the `participation_ratio` and, under
-  `[validation.routing]`, the `never_selected_fraction`; the thesis curves plot these values.
+<details>
+<summary><strong>Exact parameters and definitions</strong></summary>
+
+- **Single units:** Positive part of each unit on 60×60 bins with Gaussian smoothing $\sigma = 0.3$
+  bins. Skaggs information compared against 999 within-episode circular shifts ($\ge 5\%$ of
+  episode length); information above null is $\max(I - P_{95}, 0)$, averaged over all units with
+  silent units at zero. Fields are 4-connected components above 20% of peak; area is normalized by
+  visited bins. Split-half correlation uses raw signed codes averaged over even/odd plus 20 random
+  balanced splits. Held-out variance explained is $1 - \text{SS}_{\text{res}} / \text{SS}_{\text{tot}}$
+  between unsmoothed even and odd rate maps (both directions). Traversal hit rate is the fraction
+  of field traversals reaching 30% of the unit's 99.5th-percentile activity (units with $\ge 5$
+  traversals).
+- **Decoding:** Ridge regression with train-set standardization and 10 penalties ($10^{-6}$ to
+  $10^{3}$) selected on validation; 2-layer 128-unit ReLU MLP (AdamW, up to 200 epochs, early
+  stopping on validation). Heading is decoded as $(\sin\theta, \cos\theta)$ and scored by median
+  angular error.
+- **Similarity:** 8 million pairs sampled from different episodes (every 4th step); half-distance
+  is where mean cosine similarity drops to half its contact value.
+- **Traversals:** Forward pass over all test episodes (`evaluation.device`, auto GPU/CPU); 20%
+  field and 50% core thresholds, 30% of 99.5th-percentile response, 8 heading sectors (preferred
+  sector chosen on even episodes, scored on odd), 999 shifts (`measures.traversal_shifts`; 100 for
+  museum).
+- **Population:** Participation ratio on 5,000 random steps; trustworthiness and continuity
+  ($k = 15$) on 4,096 random steps; partial Spearman of code distance ($1 - r$) vs. Euclidean
+  distance controlling for path distance on 20×20 bins.
+
+</details>
 
 ## Running on a cluster
 
-An execution profile in `configs/launcher/` says where and how jobs run: `local` (this machine),
-`slurm` (any SLURM cluster, neutral defaults) and `hpc3` (the lab cluster the thesis ran on:
-account and QOS `klab`, its partitions, a full H100 per GPU job, MIG slices refused, `klab-7`
-excluded, 200 GB and 16 CPUs per GPU job, at most two GPU jobs at once). A profile's
-`site_env_script` names a site script under `scripts/slurm/site/` that every job sources before it
-activates the environment, and that `setup_env.sh --site` sources before the install. `hpc3.sh`
-sets the proxy and loads conda, git and `mesa-glu` (libGLU for MiniWorld) through spack. Personal
-values (an account or QOS of your own, partition, how jobs activate the environment, the SSH host
-and checkout for remote use) never go into the repository; they come from
-`~/.config/placecell/user.yaml` or `PLACECELL_*` variables, and `pc doctor` prints which file it
-reads. [docs/guide_slurm.md](docs/guide_slurm.md) lists the keys.
+Execution profiles in `configs/launcher/` define where and how jobs run: `local`, `slurm` (neutral
+defaults), and `hpc3` (lab H100 profile; see [docs/guide_hpc3.md](docs/guide_hpc3.md) and
+[docs/guide_slurm.md](docs/guide_slurm.md)). Keep personal settings (account, QOS, partition, SSH
+host/checkout) outside git in `~/.config/placecell/user.yaml` or `PLACECELL_*` environment
+variables (`pc doctor` prints which file it reads).
 
 | Command | What it does |
 |---|---|
-| `pc reproduce --profile hpc3` | submits the whole plan with `afterok` dependencies, at most `max_concurrent_gpu_jobs` GPU jobs at a time |
-| `pc submit -c <config> -o launcher=hpc3` | writes the batch script for one command and submits it (`--dry-run` only writes it) |
-| `pc hpc -c <config> -o launcher=hpc3` | from a laptop: copies the checkout to the cluster, freezes the code for the job, submits, streams the log |
-| `pc hpc-logs --job-id <id>`, `pc remote-sync` | reattach to a job's log; copy the checkout without submitting |
-| `pc reproduce --profile hpc3 --remote` | runs `pc reproduce` on the login node from a laptop |
+| `pc reproduce --profile hpc3` | Submits the full dependency chain with concurrency lanes (`max_concurrent_*_jobs`) |
+| `pc submit -c <config> -o launcher=hpc3` | Renders and submits one SLURM batch script (`--dry-run` writes without submitting) |
+| `pc hpc -c <config> -o launcher=hpc3` | From a laptop: syncs checkout, freezes code in `.code_snapshots/`, submits, streams log |
+| `pc hpc-logs --job-id <id>` / `pc remote-sync` | Reattach to a running job's log / sync checkout without submitting |
+| `pc reproduce --profile hpc3 --remote` | Syncs from a laptop and runs `pc reproduce` on the cluster login node |
 
-From a laptop, `pc hpc` and `--remote` copy the checkout to `remote.repo_root` and freeze the code
-in `.code_snapshots/`, so that later copies cannot change jobs that are queued or running.
-
-Every batch script comes from one template (`launch/submit.py`). It sets per-job temporary
-folders, caps threads, runs a CUDA check, forwards TERM to the whole process tree on a timeout
-and cleans up after it. It sources the site script, activates the environment, and then sources
-`scripts/slurm/env_miniworld.sh` or `env_jaxenstein.sh`, which set up headless EGL rendering and
-check MiniWorld or JAX before the job starts.
-
-### How jobs protect the nodes
-
-- Every job requests memory, CPUs and time, caps BLAS and OpenMP threads, and gets 120 s of
-  warning before its time runs out. On a timeout or `scancel` the batch script forwards TERM to
-  the whole process group, waits, kills what is left, and deletes its temporary folder.
-- Each job has its own temporary folder and caches, reached through a short `TMPDIR` link.
-- GPU jobs run a CUDA check first and stop within a minute on a broken GPU.
-- Collection runs in spawned worker processes, one environment per worker, never more workers
-  than the job has CPUs. A watchdog stops workers that make no progress for 300 s, a memory
-  watchdog stops them above 90% of the job's memory, and previews render in their own process
-  with a 30 s timeout.
-- A job whose input failed is cancelled instead of waiting forever, and dependency lanes keep the
-  number of running reproduction jobs at the configured limit.
-
-## Other commands
-
-- `pc sweep -c configs/study/example_grid.yaml` trains a grid of variants of one base config. It
-  trains only, so the data chain of the base config must exist: run
-  `pc pipeline -c configs/experiment/smoke_museum.yaml` first. `pc curriculum -c
-  configs/study/example_curriculum.yaml` builds its own data and trains a sequence of phases.
-- `pc analyze` can run every analysis module of the project, not only the ones the thesis uses:
-  list a module under `analysis.targets.<target>.modules` to enable it
-  (`src/placecell_research/analysis/registry.py` has the names).
-- `pc inspect-config`, `pc collect`, `pc create-split`, `pc train-vision`, `pc encode-dataset`,
-  `pc train-model`, `pc evaluate`, `pc downstream-train` and `pc downstream-rollout` run single
-  stages; `pc --help` lists everything.
+**Node-safety guardrails (built into `launch/submit.py`):**
+- Per-job `TMPDIR`/caches, capped BLAS/OpenMP threads, and a 1-minute CUDA sanity check before GPU work starts.
+- 120 s timeout warning that forwards `SIGTERM` to the entire process group and cleans up temporary files on exit or `scancel`.
+- Collection workers run spawned (one env per worker, bounded by CPU allocation) with 300 s stall and 90% memory watchdogs.
+- Failed upstream jobs cancel dependents automatically, and concurrency lanes cap active GPU/CPU jobs.
 
 ## Compute
 
-Rough figures for one condition at full size, measured on the runs behind the thesis:
+Measured on full-size WallGap runs (8,192 episodes × 2,048 steps):
 
-| Step | Resources | Time |
+| Stage | Resources | Typical runtime |
 |---|---|---|
-| Collection (8,192 episodes of 2,048 steps) | WallGap: one GPU with graphics (EGL); museum: one GPU | about 3 h |
-| Visual encoder | one GPU | about 2 h |
-| Place-cell model (128 epochs) | one GPU (H100 class) | about 4 h |
-| `pc analyze` on all test episodes | up to 181 GB RAM for the 1,024-unit encoder, 16 CPUs | about 5 h |
-| Stored forward pass (`pc collect-representations`) | one GPU | minutes |
-| `pc measures` | CPU; the codes of all test episodes (about 10 GB for 512 units); the shift nulls are computed in chunks | not timed at full size |
-| Navigation, 3 million steps per policy | CPU, pixels on a GPU; seven policies in parallel on one machine | PPO about 6 to 7 h, DQN about 9 to 11 h per batch of seven |
+| Data collection | 1 GPU (WallGap EGL or museum JAX) | ~3 h |
+| Visual autoencoder | 1 GPU | ~2 h |
+| Place-cell model (128 epochs) | 1 H100-class GPU | ~4 h |
+| `pc analyze` (all test episodes) | 16 CPUs (example-episode GIF infers 1 episode) | ~5 h |
+| `pc collect-representations` | 1 GPU | minutes |
+| `pc measures` | GPU or CPU (`evaluation.device`); chunked shift nulls | minutes–hours |
+| Navigation (3M steps / policy) | CPU (GPU for `pixels`); 7 policies in parallel | PPO ~6–7 h, DQN ~9–11 h per batch of 7 |
 
-The data chain (collection, split, visual encoder, encoding) runs three times: WallGap, museum and
-objects removed. The full plan (83 trainings, 84 measure jobs, 84 navigation policies) needs about
-750 GPU hours for the models, a little over two weeks with two GPUs at a time, and about 700 hours
-for navigation. Disk, estimated from the sizes of the thesis artifacts: a raw dataset takes over
-10 GB, an encoded one 2.6 GB, a trained model 1.4 GB, and a stored forward pass of 3 x 512 episodes
-about 3.5 GB with the place code alone and about 20 GB with all five stages; in total well under
-1 TB.
+Full thesis reproduction (3 data chains, 83 model trainings, 84 measure jobs, 84 navigation policies)
+takes ~750 GPU hours for models (~2 weeks at 2 concurrent GPUs), ~700 hours for navigation, and
+well under 1 TB of disk (raw dataset >10 GB, encoded 2.6 GB, trained model 1.4 GB, stored forward
+pass 3.5 GB for place codes / ~20 GB for all five stages).
 
 ## Repository layout
 
-```
+```text
 configs/
-  thesis/                    one config per thesis condition
-  thesis/navigation/         one config per navigation algorithm, input and goal
-  experiment/                WallGap and museum base recipes (wallgap, museum) and smoke configs
-  downstream/                navigation base configs (PPO, DQN)
-  launcher/                  execution profiles: local, slurm, hpc3
-  study/                     example sweep and curriculum
-  analysis/ collection/ dataset/ environment/ evaluation/ splits/ spatial_model/ tracking/ vision/
-                             shared blocks the recipes compose
-  reproduce.yaml             seeds, stage decoding and smoke sizes of the pc reproduce plan
+  thesis/                   50 thesis condition configs + navigation/ (28 RL configs)
+  experiment/ downstream/   base WallGap, museum, smoke, PPO, and DQN recipes
+  launcher/ study/          execution profiles (local, slurm, hpc3) + sweep/curriculum examples
+  reproduce.yaml            seeds, stage decoding, and smoke sizes for pc reproduce
 src/placecell_research/
-  config/                    typed schema, loading, validation (experiment and navigation configs)
-  launch/                    the pc command line, SLURM scripts, remote runs, user settings
-  reproduce/                 the pc reproduce plan and its local and SLURM executors
-  stages/                    one module per pipeline stage
-  envs/ collection/          MiniWorld WallGap and JAXenstein museum, data collection
-  datasets/                  Zarr datasets, splits, batch readers, node-local staging
-  vision/                    convolutional autoencoder
-  spatial_model/             place-cell model: encoder, predictor, sparsifiers, EMA teacher
-  objectives/ training/      losses and the training loop
-  evaluation/                pc evaluate, stored forward passes, decoders
-  analysis/ numerics/        pc analyze modules and their kernels
-  measures/                  pc measures, pc summarize, pc navigation-measures
-  downstream/                navigation agents
-  studies/                   pc sweep and pc curriculum
-  artifacts/ tracking/       artifact registry, run records, logging
-  utils/                     small shared helpers
-docs/                        guides: your own computer, the lab cluster hpc3, any SLURM cluster
-minimal/place_cells.py       the baseline model and its pipeline in one file
-scripts/
-  setup_env.sh               creates the conda environment and runs pc doctor
-  slurm/                     per-job environment setup (common, MiniWorld/EGL, JAXenstein)
-  slurm/site/                site scripts for setup_env.sh --site and for jobs (hpc3)
-tests/                       pytest suite
+  config/ launch/ reproduce/  typed schema, pc CLI, SLURM/remote launchers, reproduction planner
+  stages/ envs/ collection/   pipeline stages, MiniWorld WallGap, JAXenstein museum, collectors
+  datasets/ vision/           Zarr I/O, splits, staging, convolutional autoencoder
+  spatial_model/ objectives/  encoder, predictor, sparsifiers, EMA teacher, losses
+  training/ evaluation/       training loop, checkpointing, inference, decoders
+  analysis/ numerics/         pc analyze modules and rate-map/geometry kernels
+  measures/ downstream/       pc measures, pc summarize, RL navigation agents
+  studies/ artifacts/ tracking/  sweeps, curricula, artifact registry, run records
+minimal/place_cells.py      self-contained one-file baseline and pipeline
+docs/                       local, hpc3, and generic SLURM setup guides
+scripts/                    setup_env.sh and SLURM/site environment scripts
+tests/                      pytest suite
+CITATION.cff                machine-readable thesis citation metadata
+.github/workflows/ci.yml    GitHub Actions ruff + pytest workflow
 ```
+
+<details>
+<summary><strong>Other CLI commands (sweeps, curricula, single stages)</strong></summary>
+
+- `pc sweep -c configs/study/example_grid.yaml` — train a parameter grid over an existing data
+  chain (run `pc pipeline -c configs/experiment/smoke_museum.yaml` first).
+- `pc curriculum -c configs/study/example_curriculum.yaml` — build data and train a multi-phase
+  curriculum.
+- `pc analyze` — enable any extra module from `src/placecell_research/analysis/registry.py` under
+  `analysis.targets.<target>.modules`.
+- Single stages: `pc inspect-config`, `pc collect`, `pc create-split`, `pc train-vision`,
+  `pc encode-dataset`, `pc train-model`, `pc evaluate`, `pc downstream-train`,
+  `pc downstream-rollout`, `pc --version`, `pc --help`.
+
+</details>
+
+## Citation
+
+If you use this codebase or its configurations, please cite it via [CITATION.cff](CITATION.cff)
+(also available from GitHub's **Cite this repository** panel).

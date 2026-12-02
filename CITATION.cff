@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+message: "If you use this software or thesis configurations in your research, please cite it as below."
+title: "Learning Spatial Representations via Self-Supervised Learning"
+type: software
+authors:
+  - family-names: "Keffer"
+    given-names: "Peter"
+repository-code: "https://github.com/PeterKeffer/placecell-thesis"
+url: "https://github.com/PeterKeffer/placecell-thesis"
+license: "MIT"
+version: "0.1.0"
+keywords:
+  - place cells
+  - spatial representations
+  - self-supervised learning
+  - recurrent neural networks
+  - computational neuroscience
+  - navigation

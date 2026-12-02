@@ -1,25 +1,33 @@
 # Quickstart
 
-Pick the guide for the machine you run on. Each one lists every command from the clone to the
-results.
+Choose the path that fits what you want to do:
 
-- [Your own computer](docs/guide_local.md): Linux or macOS, with or without a GPU. Good for the
-  smoke test and a few conditions.
-- [The lab cluster hpc3](docs/guide_hpc3.md): the cluster the thesis ran on, where spack provides
-  conda, git and mesa-glu.
-- [Any other SLURM cluster](docs/guide_slurm.md): with a site script of your own for `module load`
-  or spack lines.
+| Goal | Where to look |
+|---|---|
+| Run the 1-file baseline in ~1 minute | `python minimal/place_cells.py --smoke` (below) |
+| Run the full package locally (Linux, macOS, or Windows via WSL2) | [docs/guide_local.md](docs/guide_local.md) |
+| Reproduce on the lab cluster (`hpc3`) | [docs/guide_hpc3.md](docs/guide_hpc3.md) |
+| Reproduce on another SLURM cluster | [docs/guide_slurm.md](docs/guide_slurm.md) |
 
-A first run on your own computer:
+## First local run
 
 ```bash
-git clone <this repository> placecell-thesis && cd placecell-thesis
+git clone https://github.com/PeterKeffer/placecell-thesis.git && cd placecell-thesis
 bash scripts/setup_env.sh
 source ~/miniforge3/etc/profile.d/conda.sh && conda activate ~/miniforge3/envs/placecell
 pc doctor
 pc reproduce --profile local --smoke --only baseline
 ```
 
-The last line runs the baseline through every stage at toy size and writes to `smoke/`. On a Mac,
-MiniWorld needs an awake display: run the last line as `caffeinate -d -i pc reproduce ...`.
-[README.md](README.md) explains what each run computes.
+Prefer [`uv`](https://docs.astral.sh/uv/)? Replace `setup_env.sh` + `conda activate` with:
+
+```bash
+uv venv --python 3.12 && source .venv/bin/activate
+uv pip install -e ".[rl,jax,dev]" -c constraints.txt
+```
+
+`pc reproduce --smoke --only baseline` runs every stage at toy size and writes to `smoke/`.
+- **macOS:** MiniWorld needs an awake display—run `caffeinate -u -t 5 && caffeinate -d -i pc reproduce ...`.
+- **Windows:** Run inside WSL2 for MiniWorld EGL and cluster-script compatibility.
+
+See [README.md](README.md) for the model overview, thesis conditions, and measures.

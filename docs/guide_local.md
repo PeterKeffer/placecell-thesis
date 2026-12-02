@@ -1,37 +1,45 @@
-# Your own computer
+# Running on your own computer
 
-Linux or macOS, with or without a GPU. The smoke test runs on any of them. The full reproduction
-needs about 750 GPU hours for the models and 700 hours for navigation
-([Compute](../README.md#compute)), so on one computer run only a few conditions, or use a cluster
-([hpc3](guide_hpc3.md), [any SLURM cluster](guide_slurm.md)). [README.md](../README.md) explains
-what each run computes.
+Works on Linux, macOS, or Windows (via WSL2), with or without a GPU. Local machines are ideal for
+smoke tests, `minimal/place_cells.py`, and single conditions. Full thesis reproduction takes ~750
+GPU hours for models and ~700 hours for navigation ([Compute](../README.md#compute)), so use a
+cluster for the full plan ([hpc3](guide_hpc3.md) or [any SLURM cluster](guide_slurm.md)).
 
 ## 1. Set up
 
+**Option A — conda via `setup_env.sh`:**
+
 ```bash
-git clone <this repository> placecell-thesis && cd placecell-thesis
+git clone https://github.com/PeterKeffer/placecell-thesis.git && cd placecell-thesis
 bash scripts/setup_env.sh
 source ~/miniforge3/etc/profile.d/conda.sh && conda activate ~/miniforge3/envs/placecell
 pc doctor
 ```
 
-`setup_env.sh` uses your conda, or installs Miniforge into `--prefix` (default `~/miniforge3`)
-when it finds none, and creates the environment in `<prefix>/envs/placecell`
-([what it installs](../README.md#install)). It ends by printing the line that activates the
-environment; the third line above is that line for the default prefix. `--dry-run` prints every
-step and runs none.
+`setup_env.sh` uses your existing conda (or installs Miniforge into `--prefix`, default
+`~/miniforge3`), creates `<prefix>/envs/placecell` pinned to `constraints.txt`, and prints the
+exact activation command. Pass `--dry-run` to preview without changing anything, or `--gpu cpu` /
+`--gpu cuda` to override device detection.
 
-| Computer | PyTorch and JAX | MiniWorld (WallGap) renders through |
+**Option B — [`uv`](https://docs.astral.sh/uv/) (Python 3.12):**
+
+```bash
+git clone https://github.com/PeterKeffer/placecell-thesis.git && cd placecell-thesis
+uv venv --python 3.12 && source .venv/bin/activate
+uv pip install -e ".[rl,jax,dev]" -c constraints.txt
+pc doctor
+```
+
+### Platform notes
+
+| Machine | PyTorch / JAX | MiniWorld (WallGap) rendering |
 |---|---|---|
-| Mac | PyTorch on the Apple GPU (MPS), JAX on the CPU | the window system; the display must be awake |
-| Linux with an NVIDIA GPU | CUDA builds | the NVIDIA EGL driver (system `libEGL.so.1`) |
-| Linux without a GPU | CPU builds | a software Mesa build with EGL |
+| macOS | PyTorch on MPS, JAX on CPU | Window system (keep display awake: `caffeinate -u -t 5 && caffeinate -d -i <cmd>`) |
+| Linux (NVIDIA GPU) | CUDA builds | System NVIDIA EGL driver (`libEGL.so.1`) |
+| Linux (CPU only) | CPU builds | Software Mesa EGL (set the Mesa env vars from `scripts/slurm/env_miniworld.sh`) |
+| Windows | Use WSL2 | Same as Linux above |
 
-`--gpu cpu` or `--gpu cuda` overrides the guess. On a Mac, `caffeinate -u -t 5` wakes the display
-and `caffeinate -d -i <command>` keeps it awake while MiniWorld runs. On Linux without a GPU, set
-the variables that the CPU branch of `scripts/slurm/env_miniworld.sh` sets for a software Mesa
-build (`__EGL_VENDOR_LIBRARY_FILENAMES`, `LIBGL_DRIVERS_PATH`, `LD_LIBRARY_PATH`). The museum
-environment (JAXenstein) renders in JAX and needs neither.
+The museum environment (JAXenstein) renders in JAX and needs no display or EGL setup.
 
 ## 2. Smoke test
 
@@ -40,12 +48,11 @@ pc reproduce --profile local --smoke --only baseline
 pytest tests/
 ```
 
-The first line runs the baseline through every stage at toy size: data, visual encoder, model,
-stored forward pass, measures, one navigation policy and the summaries. It writes to `smoke/`. The
-numbers mean nothing; the run shows that everything works. Without `--only` the smoke runs all 154
-jobs of the plan, about 90 minutes and 1.7 GB on an M-series Mac.
+The smoke run executes the full baseline chain at toy size (data, visual encoder, model, forward
+pass, measures, one navigation policy, and summaries) into `smoke/`. Omitting `--only` runs all
+154 smoke jobs (~90 minutes, ~1.7 GB on an M-series Mac).
 
-## 3. Reproduce
+## 3. Run conditions
 
 ```bash
 pc reproduce --profile local --dry-run
@@ -53,14 +60,16 @@ pc reproduce --profile local --only baseline,no_competition --seeds 42
 pc reproduce --profile local
 ```
 
-The first line prints the plan. The second runs two conditions with one seed; the runs they depend
-on are added. The third runs the whole plan, one job after the other. If a job fails, the command
-stops; fix the cause and run it again, and finished jobs are skipped.
+`--dry-run` prints the planned commands without running them. Any upstream dependencies are added
+automatically. If a step fails, fix the issue and rerun the same command—completed steps are
+skipped.
 
-## 4. Results
+## 4. Where results live
 
-`measures/summary.csv` holds one row per condition (mean and SD over seeds), and
-`measures/<condition>__seed<seed>__<model>.csv` the measures of one model. Navigation results are in
-`navigation/summary.csv` and `navigation/policies.csv`. Models and reports are in `artifacts/`, run
-records in `runs/by_id/`. [README.md](../README.md#reproducing-the-thesis) maps the columns to the
-thesis tables.
+- `measures/summary.csv` — mean and SD across seeds per condition
+- `measures/<condition>__seed<seed>__<model>.csv` — per-model measures (`_units.csv` and
+  `_within_episode.csv` sit alongside it)
+- `navigation/summary.csv` and `navigation/policies.csv` — RL navigation results
+- `artifacts/` and `runs/by_id/` — cached datasets, checkpoints, reports, and logs
+
+See [Reproducing the thesis](../README.md#reproducing-the-thesis) for the column-to-table mapping.

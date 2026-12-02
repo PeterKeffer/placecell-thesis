@@ -1,69 +1,62 @@
-# Any SLURM cluster
+# Running on any SLURM cluster
 
-For a SLURM cluster other than the lab's ([hpc3](guide_hpc3.md) has its own guide). The repository
-needs three things from you: a site script if the cluster provides tools through `module load` or
-spack, a launcher profile with the settings everyone on the cluster shares, and your personal
-values. [README.md](../README.md) explains what the jobs compute, how they protect the nodes and
-how much compute they need.
+Guide for adapting the repository to a SLURM cluster other than `hpc3` ([hpc3 guide](guide_hpc3.md)).
+Setup takes three small pieces: an optional site script (for `module load` / `spack`), a shared
+launcher profile, and your personal values in `~/.config/placecell/user.yaml`.
 
-## 1. Site script (clusters with modules or spack)
+## 1. Site script (only if your cluster uses modules or spack)
 
-Skip this step if conda is already on your PATH or the cluster provides none; `setup_env.sh` then
-uses your conda or installs Miniforge. Otherwise write `scripts/slurm/site/<cluster>.sh` with the
-proxy, the module or spack lines and any exports your cluster needs:
+Skip this if `conda` is already on `PATH` (or if you want `setup_env.sh` to install Miniforge).
+Otherwise create `scripts/slurm/site/<cluster>.sh` (see `scripts/slurm/site/hpc3.sh` for a full
+spack example):
 
 ```bash
 export http_proxy=http://<proxy>:<port> https_proxy=http://<proxy>:<port>
 _placecell_shell_options="$(shopt -po nounset pipefail || true)"
 case "$-" in *e*) _placecell_shell_options+=$'\nset -e' ;; esac
 set +euo pipefail
-module load miniconda3            # or: spack load miniconda3
+module load miniconda3   # or: spack load miniconda3
 module load git
 eval "${_placecell_shell_options}"
 unset _placecell_shell_options
 ```
 
-`setup_env.sh --site <cluster>` sources it before anything else and uses the conda it puts on PATH;
-it never installs Miniforge then. Every job sources it before it activates the environment. The
-option lines keep the caller's shell settings, since the script runs both in your login shell and
-in jobs under `set -euo pipefail`, where module and spack functions often fail. If MiniWorld needs
-a `libGLU` from a module, export its `lib` folder as `PLACECELL_EXTRA_LIBRARY_PATH`.
-`scripts/slurm/site/hpc3.sh` is a complete example with spack.
+- The shell-option wrapper preserves `set -euo pipefail` inside batch scripts, where `module` and
+  `spack` helpers often return non-zero.
+- If MiniWorld needs `libGLU` from a module, export its `lib` directory as
+  `PLACECELL_EXTRA_LIBRARY_PATH`.
+- `setup_env.sh --site <cluster>` and every job source this script automatically before activating
+  the environment.
 
-## 2. Set up
+## 2. Set up the environment
 
 ```bash
-git clone <this repository> placecell-thesis && cd placecell-thesis
-bash scripts/setup_env.sh --site <cluster> --prefix <a folder on shared storage>
-# run the activation line that setup_env.sh prints at the end
+git clone https://github.com/PeterKeffer/placecell-thesis.git && cd placecell-thesis
+bash scripts/setup_env.sh --site <cluster> --prefix <folder on shared storage>
+# run the activation command printed at the end of setup_env.sh
 pc doctor --no-render
 ```
 
-Leave out `--site <cluster>` without a site script. The environment (about 8 GB) goes to
-`<prefix>/envs/placecell`, also when conda comes from a module; keep it and the checkout on storage
-that the compute nodes see. Temporary files and package caches go to `<prefix>/setup_tmp` during
-the install and are removed at the end. On a login node with `sbatch` the script installs CUDA
-builds of PyTorch and JAX. `pc doctor --no-render` skips rendering on a login node without a GPU;
-every job checks CUDA, EGL and the MiniWorld textures itself before it starts.
+Omit `--site <cluster>` if you didn't write a site script. Keep the checkout and `<prefix>/envs/placecell`
+(~8 GB) on storage visible to compute nodes; temporary install files stay under `<prefix>/setup_tmp`
+and are deleted afterward. On a login node with `sbatch`, `setup_env.sh` automatically selects CUDA
+builds of PyTorch and JAX.
 
-## 3. Launcher profile and personal values
+## 3. Configure the launcher profile & personal values
 
-Copy `configs/launcher/slurm.yaml` to `configs/launcher/<cluster>.yaml` for the settings everyone on
-the cluster shares:
+Copy `configs/launcher/slurm.yaml` to `configs/launcher/<cluster>.yaml` for cluster-wide defaults:
 
-- `partition`, `account`, `qos`: when they are the same for everyone.
-- `gpu_type`: the GPU type in `--gres`. MiniWorld needs a full GPU with the NVIDIA driver.
-- `mig_gpu_types`: MIG slice types of the cluster, if any; requests that could land on one are
-  refused.
-- `exclude_nodes`, `constraint`: nodes to avoid, node features to require.
-- `job_resources.measures.partition` and `job_resources.summary.partition`: a CPU partition, if
-  GPU partitions refuse jobs without a GPU.
-- `max_concurrent_gpu_jobs`, `max_concurrent_cpu_jobs`: how many reproduction jobs run at once.
-- `site_env_script: site/<cluster>.sh`, the site script of step 1.
+| Key | Purpose |
+|---|---|
+| `partition`, `account`, `qos` | Shared cluster defaults (leave empty if per-user) |
+| `gpu_type`, `mig_gpu_types` | GPU type for `--gres`; MIG types to refuse (MiniWorld needs a full GPU) |
+| `exclude_nodes`, `constraint` | Nodes to avoid / SLURM node features to require |
+| `job_resources.measures.partition`, `job_resources.summary.partition` | CPU partition for GPU-less jobs |
+| `max_concurrent_gpu_jobs`, `max_concurrent_cpu_jobs` | Lane caps on simultaneously running reproduction jobs |
+| `site_env_script` | Relative path to your step-1 script (`site/<cluster>.sh`) |
 
-Personal values go into `~/.config/placecell/user.yaml` (or the variables
-`PLACECELL_SLURM_PARTITION`, `PLACECELL_SLURM_ACCOUNT`, `PLACECELL_SLURM_QOS`) and win over the
-profile:
+Put personal overrides in `~/.config/placecell/user.yaml` (never committed to git; these override
+the profile, as do `PLACECELL_SLURM_PARTITION`, `PLACECELL_SLURM_ACCOUNT`, and `PLACECELL_SLURM_QOS`):
 
 ```yaml
 launcher:
@@ -74,27 +67,20 @@ exports:
   PLACECELL_MESA_PREFIX: <software Mesa build, for MiniWorld on CPU nodes>
 ```
 
-GPU nodes need the system `libEGL.so.1` (libglvnd) and the NVIDIA EGL vendor file, which the NVIDIA
-driver installs. Set `PLACECELL_EGL_LIBRARY` if `libEGL.so.1` is not in `/usr/lib64` or
-`/usr/lib/x86_64-linux-gnu`. MiniWorld jobs on CPU nodes need the software Mesa build in
-`PLACECELL_MESA_PREFIX`.
+> **EGL on compute nodes:** GPU nodes need system `libEGL.so.1` and the NVIDIA EGL vendor JSON
+> (set `PLACECELL_EGL_LIBRARY` if `libEGL.so.1` is outside `/usr/lib64` or `/usr/lib/x86_64-linux-gnu`).
+> MiniWorld jobs on CPU nodes need software Mesa in `PLACECELL_MESA_PREFIX`.
 
-## 4. Reproduce
+## 4. Submit and monitor jobs
 
 ```bash
-pc reproduce --profile <cluster> --dry-run
+pc reproduce --profile <cluster> --dry-run             # inspect generated #SBATCH & source lines
 pc reproduce --profile <cluster> --smoke --only baseline
 pc reproduce --profile <cluster>
 ```
 
-The first line prints the plan and writes the batch scripts without submitting; check the
-`#SBATCH` lines and the `source` lines there. The second submits the baseline chain at toy size (7
-small jobs, output in `smoke/`). The third submits the whole plan as a SLURM dependency chain.
-Running it again submits only jobs that are neither finished nor queued. `--only <conditions>` and
-`--seeds 42` narrow the plan. Without a profile of your own, `--profile slurm` uses the neutral
-defaults and your user file.
-
-## 5. Watch and stop jobs
+Without a custom profile, `--profile slurm` uses neutral defaults plus your `user.yaml`. Rerunning
+`pc reproduce` submits only unfinished, non-queued steps.
 
 ```bash
 squeue --me -o '%.10i %.45j %.8T %.10M %R'
@@ -103,29 +89,20 @@ scancel <jobid>
 squeue --me -h -o '%i %j' | awk '$2 ~ /^pc\./ {print $1}' | xargs -r scancel
 ```
 
-Reproduction jobs are named `pc.<step>`, for example `pc.train.baseline.s42`. `scancel <jobid>`
-stops one job and the jobs that wait for it. The last line stops the whole reproduction and nothing
-else.
+## 5. Results & submitting from a laptop
 
-## 6. Results
+Outputs go to `measures/`, `navigation/`, `artifacts/`, `runs/by_id/`, and `runs/slurm_logs/`
+([column mapping](../README.md#reproducing-the-thesis)).
 
-`measures/summary.csv` holds one row per condition (mean and SD over seeds), and
-`measures/<condition>__seed<seed>__<model>.csv` the measures of one model. Navigation results are
-in `navigation/summary.csv` and `navigation/policies.csv`. Models and reports are in `artifacts/`,
-run records in `runs/by_id/`, logs in `runs/slurm_logs/`.
-[README.md](../README.md#reproducing-the-thesis) maps the columns to the thesis tables.
-
-## 7. From a laptop
-
-The laptop's `~/.config/placecell/user.yaml`:
+To launch from a laptop, add a `remote:` block to the laptop's `~/.config/placecell/user.yaml`:
 
 ```yaml
 remote:
-  host: <ssh alias of the login node>
-  repo_root: <checkout on the cluster>
-  python: <the python path printed at the end of setup_env.sh on the login node>
+  host: <ssh alias of login node>
+  repo_root: <checkout path on cluster>
+  python: <python path printed by setup_env.sh>
 ```
 
-`pc reproduce --profile <cluster> --remote` then copies the checkout and submits from the login
-node; `pc hpc -c configs/thesis/<condition>.yaml -o launcher=<cluster>` does the same for one run
-and streams its log ([Running on a cluster](../README.md#running-on-a-cluster)).
+Then use `pc reproduce --profile <cluster> --remote` or
+`pc hpc -c configs/thesis/<condition>.yaml -o launcher=<cluster>`
+([Running on a cluster](../README.md#running-on-a-cluster)).
