@@ -89,11 +89,15 @@ def iterate_dataset_batches(
     device: torch.device,
     observation_source: Literal["latent", "rgb", "both"] = "both",
     max_episodes: int | None = None,
+    episode_ids: list[int] | None = None,
 ) -> Iterator[dict[str, torch.Tensor]]:
     """Read batches directly from the canonical dataset Zarr schema."""
     zarr, _ = require_zarr()
     dataset_group = zarr.open(str(stage_dataset_dir(dataset_directory) / "dataset.zarr"), mode="r")
-    episode_ids = load_split_indices(split_directory, split_name)
+    if episode_ids is None:
+        episode_ids = load_split_indices(split_directory, split_name)
+    else:
+        episode_ids = [int(episode_id) for episode_id in episode_ids]
     if max_episodes is not None and max_episodes > 0:
         episode_ids = episode_ids[: max(0, int(max_episodes))]
     if not episode_ids:

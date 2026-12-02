@@ -72,18 +72,33 @@ def shifted_hit_rates(
     """Hit rate of every unit under each circular shift, drawing chunk_size shifts at a time."""
     rng = np.random.default_rng(SEED)
     rates = np.full((field_masks.shape[0], shifts), np.nan, dtype=np.float32)
+    index_dtype = np.int32 if spatial_bins.size < 2**31 else np.int64
+    unit_traversals: list[tuple[int, np.ndarray, np.ndarray]] = []
+    for unit in units:
+        in_field = field_masks[unit][spatial_bins]
+        start_indices, traversal_id = traversal_table(in_field, segment_start)
+        if start_indices.size == 0:
+            unit_traversals.append(
+                (unit, np.zeros(0, dtype=index_dtype), np.zeros(0, dtype=index_dtype))
+            )
+            continue
+        field_steps = np.flatnonzero(in_field).astype(index_dtype, copy=False)
+        compressed_starts = np.flatnonzero(np.diff(traversal_id[field_steps], prepend=-1)).astype(
+            index_dtype, copy=False
+        )
+        unit_traversals.append((unit, field_steps, compressed_starts))
     for chunk_start in range(0, shifts, chunk_size):
         chunk = [
             shifted_index(starts, lengths, rng)
             for _ in range(min(chunk_size, shifts - chunk_start))
         ]
-        for unit in units:
-            in_field = field_masks[unit][spatial_bins]
-            start_indices, _ = traversal_table(in_field, segment_start)
+        for unit, field_steps, compressed_starts in unit_traversals:
+            if compressed_starts.size == 0:
+                continue
             strong = strong_all[:, unit]
             for offset, index in enumerate(chunk):
-                rates[unit, chunk_start + offset] = hits_per_traversal(
-                    in_field & strong[index], start_indices
+                rates[unit, chunk_start + offset] = np.logical_or.reduceat(
+                    strong[index[field_steps]], compressed_starts
                 ).mean()
     return rates
 
@@ -100,7 +115,7 @@ def traversal_measures(
 ) -> dict[str, np.ndarray]:
     """Per-unit traversal response, core response, heading sectors and shift null."""
     num_units = codes.shape[-1]
-    positive = np.maximum(codes, 0.0).astype(np.float32)
+    positive = np.maximum(codes, np.float32(0.0)).astype(np.float32, copy=False)
     data = AnalysisInput(
         representation=positive,
         position_xy=position_xy,
@@ -116,6 +131,7 @@ def traversal_measures(
     statistics = get_or_compute_episode_bin_statistics(
         data, num_bins_x=BINS, num_bins_y=BINS, bounds=None
     )
+    del positive, data
     if statistics is None:
         raise RuntimeError("No valid steps.")
     num_bins = statistics.num_bins_x * statistics.num_bins_y

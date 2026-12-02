@@ -53,7 +53,9 @@ def scores(prediction: np.ndarray, target: np.ndarray, task: str) -> dict[str, f
         errors = angular_error(prediction, target)
         return {"median_error_degrees": float(np.median(errors))}
     mse = np.mean((prediction - target) ** 2, axis=0)
-    return {"rmse": float(np.sqrt(mse.mean())), "r2": float(np.mean(1 - mse / target.var(0)))}
+    variance = target.var(0)
+    r2 = np.where(variance > 0, 1 - mse / np.where(variance > 0, variance, 1.0), np.nan)
+    return {"rmse": float(np.sqrt(mse.mean())), "r2": float(np.mean(r2))}
 
 
 def normalize_stats(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -175,6 +177,8 @@ def shift_control(prediction: np.ndarray, row_counts: list[int]) -> np.ndarray:
             )
         shifted.append(block)
         offset += length
+    if not shifted:
+        return np.empty((0, prediction.shape[1]), dtype=prediction.dtype)
     return np.concatenate(shifted)
 
 

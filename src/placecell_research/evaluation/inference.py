@@ -132,6 +132,7 @@ def collect_representations(
     max_episodes: int | None = None,
     progress_callback: Callable[[ProgressUpdate], None] | None = None,
     input_batch_cache: InputBatchCache | None = None,
+    episode_ids: list[int] | None = None,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     """Run inference and collect requested representations and aligned metadata."""
     representation_chunks: dict[str, list[np.ndarray]] = {name: [] for name in source_names}
@@ -149,6 +150,7 @@ def collect_representations(
         max_episodes=max_episodes,
         progress_callback=progress_callback,
         input_batch_cache=input_batch_cache,
+        episode_ids=episode_ids,
     )
     with closing(batches):
         for representations, metadata in batches:
@@ -156,10 +158,13 @@ def collect_representations(
                 representation_chunks[name].append(value)
             for name, value in metadata.items():
                 metadata_chunks.setdefault(name, []).append(value)
-    return (
-        {name: _concatenate_and_release(chunks) for name, chunks in representation_chunks.items()},
-        {name: _concatenate_and_release(chunks) for name, chunks in metadata_chunks.items()},
-    )
+    joined_representations: dict[str, np.ndarray] = {}
+    for name in list(representation_chunks):
+        joined_representations[name] = _concatenate_and_release(representation_chunks.pop(name))
+    joined_metadata: dict[str, np.ndarray] = {}
+    for name in list(metadata_chunks):
+        joined_metadata[name] = _concatenate_and_release(metadata_chunks.pop(name))
+    return joined_representations, joined_metadata
 
 
 def iter_representation_batches(
@@ -175,6 +180,7 @@ def iter_representation_batches(
     max_episodes: int | None = None,
     progress_callback: Callable[[ProgressUpdate], None] | None = None,
     input_batch_cache: InputBatchCache | None = None,
+    episode_ids: list[int] | None = None,
 ) -> Iterator[tuple[dict[str, np.ndarray], dict[str, np.ndarray]]]:
     """Yield aligned host arrays; close early consumers to restore model mode."""
     total_started_at = perf_counter()
@@ -190,10 +196,15 @@ def iter_representation_batches(
         observation_source = getattr(observation_source, "observation_source", "both")
         _add_elapsed(timing_seconds, "resolve_observation_source", section_started_at)
     requested_batch_keys = list(include_batch_keys or [])
-    episode_ids = load_split_indices(split_directory, split_name)
+    explicit_episode_ids = None if episode_ids is None else [int(i) for i in episode_ids]
+    resolved_episode_ids = (
+        load_split_indices(split_directory, split_name)
+        if explicit_episode_ids is None
+        else list(explicit_episode_ids)
+    )
     if max_episodes is not None and max_episodes > 0:
-        episode_ids = episode_ids[:max_episodes]
-    total_batches = max(1, int(ceil(len(episode_ids) / max(batch_size, 1))))
+        resolved_episode_ids = resolved_episode_ids[:max_episodes]
+    total_batches = max(1, int(ceil(len(resolved_episode_ids) / max(batch_size, 1))))
     processed_batches = 0
     if progress_callback is not None:
         progress_callback(
@@ -207,19 +218,24 @@ def iter_representation_batches(
         )
 
     def read_batches() -> Iterator[dict[str, torch.Tensor]]:
+        kwargs: dict[str, Any] = {
+            "observation_source": observation_source,
+            "max_episodes": max_episodes,
+        }
+        if explicit_episode_ids is not None:
+            kwargs["episode_ids"] = explicit_episode_ids
         return iterate_dataset_batches(
             dataset_directory,
             split_directory,
             split_name,
             batch_size,
             device,
-            observation_source=observation_source,
-            max_episodes=max_episodes,
+            **kwargs,
         )
 
     batch_iterator = (
         read_batches()
-        if input_batch_cache is None
+        if input_batch_cache is None or explicit_episode_ids is not None
         else input_batch_cache.iterate(
             (
                 str(dataset_directory),
@@ -307,7 +323,10 @@ def iter_representation_batches(
                 "metadata_to_numpy",
             ),
         )
-        + f" batches={processed_batches} episodes={len(episode_ids)} batch_size={batch_size}",
+        + (
+            f" batches={processed_batches} episodes={len(resolved_episode_ids)}"
+            f" batch_size={batch_size}"
+        ),
         file=sys.stderr,
         flush=True,
     )

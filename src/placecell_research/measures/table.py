@@ -108,7 +108,10 @@ def _number(text: str) -> float | None:
 
 def summarize(paths: list[Path]) -> list[dict]:
     """One row per condition: n, mean and sample SD of every numeric column over its rows."""
-    rows = [row for path in paths for row in csv.DictReader(path.open())]
+    rows: list[dict] = []
+    for path in paths:
+        with path.open() as stream:
+            rows.extend(csv.DictReader(stream))
     groups: dict[str, list[dict]] = defaultdict(list)
     for row in rows:
         groups[row["condition"]].append(row)

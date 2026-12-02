@@ -11,8 +11,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import matplotlib.pyplot as plt
+import numpy as np
 
 from placecell_research.analysis.base import AnalysisInput, AnalysisResult
+from placecell_research.analysis.episode_dynamics import select_episode_index
 from placecell_research.analysis.registry import (
     run_analysis_modules,
     run_comparative_modules,
@@ -26,6 +28,9 @@ from placecell_research.artifacts.compatibility import (
     CompatibilityReference,
     validate_artifact_compatibility,
 )
+from placecell_research.datasets.batch_iterator import load_split_indices
+from placecell_research.datasets.staging import stage_dataset_dir
+from placecell_research.datasets.zarr_io import require_zarr
 from placecell_research.evaluation.inference import InputBatchCache
 from placecell_research.evaluation.runtime import publish_report
 from placecell_research.utils.memory_watchdog import read_current_rss_mb
@@ -339,6 +344,58 @@ def execute_single_work_items(
     _release_work_item_memory()
 
 
+def _preselect_combined_example_episode(
+    analysis_payload: dict[str, object],
+    references: list[AnalysisSourceReference],
+    *,
+    registry,
+    max_episodes: int | None,
+) -> tuple[int, int] | None:
+    """Select the single episode for combined_episode_dynamics before running model inference."""
+    if str(analysis_payload.get("module", "")) != "combined_episode_dynamics" or not references:
+        return None
+    first = references[0]
+    first_dataset_key = (
+        first.dataset_artifact_type,
+        first.dataset_artifact_id,
+        first.split_artifact_id,
+        first.split_name,
+    )
+    if any(
+        (
+            ref.dataset_artifact_type,
+            ref.dataset_artifact_id,
+            ref.split_artifact_id,
+            ref.split_name,
+        )
+        != first_dataset_key
+        for ref in references[1:]
+    ):
+        return None
+    dataset_artifact = registry.load(first.dataset_artifact_type, first.dataset_artifact_id)
+    split_artifact = registry.load("split_set", first.split_artifact_id)
+    zarr_path = stage_dataset_dir(dataset_artifact.path) / "dataset.zarr"
+    split_file = split_artifact.path / "split_indices.json"
+    if not zarr_path.exists() or not split_file.is_file():
+        return None
+    episode_ids = load_split_indices(split_artifact.path, first.split_name)
+    if max_episodes is not None and max_episodes > 0:
+        episode_ids = episode_ids[:max_episodes]
+    if not episode_ids:
+        return None
+    zarr, _ = require_zarr()
+    dataset_group = zarr.open(str(zarr_path), mode="r")
+    valid_steps = np.asarray(dataset_group["masks"]["valid_steps"][episode_ids], dtype=bool)
+    requested_episode_index = int(analysis_payload.get("example_episode_index", -1))
+    random_seed = analysis_payload.get("example_episode_random_seed")
+    selected_index = select_episode_index(
+        valid_steps,
+        requested_episode_index=requested_episode_index,
+        random_seed=None if random_seed in {None, ""} else int(random_seed),
+    )
+    return selected_index, int(episode_ids[selected_index])
+
+
 def execute_comparative_work_items(
     comparative_work_items: list[tuple[str, dict[str, object], list[AnalysisSourceReference]]],
     *,
@@ -385,10 +442,22 @@ def execute_comparative_work_items(
                 "across encoders on purpose."
             ),
         )
-        collection_plan = make_collection_plan(
-            source_names=tuple(sorted({reference.source_name for reference in references})),
-            include_batch_keys=tuple(required_comparative_batch_keys(analysis_payload)),
+        preselected = _preselect_combined_example_episode(
+            analysis_payload,
+            references,
+            registry=registry,
+            max_episodes=analysis_max_episodes,
         )
+        plan_kwargs: dict[str, object] = {
+            "source_names": tuple(sorted({reference.source_name for reference in references})),
+            "include_batch_keys": tuple(required_comparative_batch_keys(analysis_payload)),
+        }
+        effective_payload = analysis_payload
+        if preselected is not None:
+            selected_episode_index, selected_dataset_episode_id = preselected
+            plan_kwargs["episode_ids"] = (selected_dataset_episode_id,)
+            effective_payload = {**analysis_payload, "example_episode_index": 0}
+        collection_plan = make_collection_plan(**plan_kwargs)
         collection_cache: dict[CollectionCacheKey, CollectionCacheValue] = {}
         analysis_inputs = [
             build_analysis_input(
@@ -419,7 +488,7 @@ def execute_comparative_work_items(
                 labels,
                 comparative_output_dir,
                 {
-                    "comparative": {analysis_name: analysis_payload},
+                    "comparative": {analysis_name: effective_payload},
                     "max_cost_tier": analysis_config["max_cost_tier"],
                 },
                 progress_callback=lambda completed_name: progress.advance(
@@ -434,6 +503,11 @@ def execute_comparative_work_items(
                 reason=type(exc).__name__,
             )
             raise
+        if preselected is not None:
+            selected_episode_index = preselected[0]
+            for result in completed_comparative_results.values():
+                if "selected_episode_index" in result.metrics:
+                    result.metrics["selected_episode_index"] = float(selected_episode_index)
         comparative_results.update(completed_comparative_results)
         snapshot_partial_and_refresh(
             partial_analysis_dir,

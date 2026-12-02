@@ -96,6 +96,7 @@ class CollectionPlan:
 
     source_names: tuple[str, ...]
     include_batch_keys: tuple[str, ...] = ()
+    episode_ids: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -514,6 +515,14 @@ def _build_analysis_input(
                 )
             model = model_cache[reference.model_artifact_id]
             configure_open_loop_rollout(model, collection_plan.source_names)
+            collect_kwargs: dict[str, object] = {
+                "batch_size": batch_size,
+                "include_batch_keys": list(collection_plan.include_batch_keys),
+                "max_episodes": max_episodes,
+                "input_batch_cache": input_batch_cache,
+            }
+            if collection_plan.episode_ids is not None:
+                collect_kwargs["episode_ids"] = list(collection_plan.episode_ids)
             return collect_representations(
                 model,
                 dataset_artifact.path,
@@ -521,18 +530,18 @@ def _build_analysis_input(
                 reference.split_name,
                 list(collection_plan.source_names),
                 device,
-                batch_size=batch_size,
-                include_batch_keys=list(collection_plan.include_batch_keys),
-                max_episodes=max_episodes,
-                input_batch_cache=input_batch_cache,
+                **collect_kwargs,
             )
 
         request = None
         if representation_set_directory is not None:
             stored_inference = read_representation_manifest(representation_set_directory)
-            episode_ids = load_split_indices(split_artifact.path, reference.split_name)
-            if max_episodes is not None and max_episodes > 0:
-                episode_ids = episode_ids[:max_episodes]
+            if collection_plan.episode_ids is not None:
+                episode_ids = list(collection_plan.episode_ids)
+            else:
+                episode_ids = load_split_indices(split_artifact.path, reference.split_name)
+                if max_episodes is not None and max_episodes > 0:
+                    episode_ids = episode_ids[:max_episodes]
             request = RepresentationRequest(
                 place_model_artifact_id=reference.model_artifact_id,
                 dataset_artifact_id=reference.dataset_artifact_id,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -15,6 +16,7 @@ from placecell_research.artifacts.registry import ArtifactRegistry
 from placecell_research.config import load_experiment_config
 from placecell_research.evaluation.inference import collect_representations, load_model_checkpoint
 from placecell_research.evaluation.representation_store import read_representation_manifest
+from placecell_research.utils.device import resolve_device
 from placecell_research.utils.repo_paths import find_repo_root
 
 from .data import (
@@ -74,16 +76,23 @@ def decoding_row(
     return row, curves
 
 
-def full_test_codes(registry: ArtifactRegistry, directory: Path, checkpoint: str, top_k: int):
-    """encoder.place_codes of every test episode, from a CPU forward pass."""
+def full_test_codes(
+    registry: ArtifactRegistry,
+    directory: Path,
+    checkpoint: str,
+    top_k: int,
+    *,
+    device: torch.device | None = None,
+):
+    """encoder.place_codes of every test episode, from a forward pass on device."""
     manifest = read_representation_manifest(directory)
     model_artifact = registry.load("place_model", manifest["place_model_artifact_id"])
     dataset = registry.load(manifest["dataset_artifact_type"], manifest["dataset_artifact_id"])
     split = registry.load("split_set", manifest["split_artifact_id"])
-    device = torch.device("cpu")
-    model, _ = load_model_checkpoint(model_artifact.path, device, selection=checkpoint)
+    resolved_device = torch.device("cpu") if device is None else device
+    model, _ = load_model_checkpoint(model_artifact.path, resolved_device, selection=checkpoint)
     representations, metadata = collect_representations(
-        model, dataset.path, split.path, "test", [PLACE_CODE_SOURCE], device, batch_size=8
+        model, dataset.path, split.path, "test", [PLACE_CODE_SOURCE], resolved_device, batch_size=8
     )
     codes = representations[PLACE_CODE_SOURCE]
     if top_k:
@@ -121,6 +130,8 @@ def measure_model(config_path: Path, overrides: list[str], *, include_inputs: bo
 
     test = load_split(directory, "test", [PLACE_CODE_SOURCE], read_time_top_k=top_k)
     codes = test.sources[PLACE_CODE_SOURCE]
+    num_units = int(codes.shape[-1])
+    num_steps = int(test.valid_steps.shape[1])
     print(f"[measures] single units on {codes.shape}", file=sys.stderr, flush=True)
     per_unit, population = single_unit_measures(
         codes,
@@ -145,17 +156,23 @@ def measure_model(config_path: Path, overrides: list[str], *, include_inputs: bo
         **population,
         **unit_row,
     }
-    decoding, curves = decoding_row(directory, top_k, include_inputs=include_inputs)
-    row |= decoding
     similarity_inputs = {"place_code": codes}
     if test.latent is not None:
         similarity_inputs["visual_latent"] = test.latent
     print("[measures] similarity", file=sys.stderr, flush=True)
-    row |= similarity_half_distances(
+    similarity = similarity_half_distances(
         similarity_inputs, test.position_xy, test.heading, test.valid_steps
     )
+    del similarity_inputs, codes, test
+    gc.collect()
+    decoding, curves = decoding_row(directory, top_k, include_inputs=include_inputs)
+    row |= decoding
+    row |= similarity
     print("[measures] traversals over all test episodes", file=sys.stderr, flush=True)
-    full_codes, metadata = full_test_codes(registry, directory, checkpoint, top_k)
+    inference_device = resolve_device(config.evaluation.device)
+    full_codes, metadata = full_test_codes(
+        registry, directory, checkpoint, top_k, device=inference_device
+    )
     traversal = traversal_measures(
         full_codes,
         metadata["position_xy"],
@@ -165,6 +182,8 @@ def measure_model(config_path: Path, overrides: list[str], *, include_inputs: bo
         shifts=settings.traversal_shifts,
     )
     row["traversal_test_episodes"] = int(full_codes.shape[0])
+    del full_codes, metadata
+    gc.collect()
     row |= traversal_summary(traversal)
     full_row, missing = full_analysis_row(analysis_report_metrics(report))
     if missing:
@@ -182,14 +201,14 @@ def measure_model(config_path: Path, overrides: list[str], *, include_inputs: bo
         output_dir / f"{stem}_units.csv",
         [
             {"unit": unit, **{key: float(value[unit]) for key, value in unit_columns.items()}}
-            for unit in range(codes.shape[-1])
+            for unit in range(num_units)
         ],
     )
     write_rows(
         output_dir / f"{stem}_within_episode.csv",
         [
             {"step": step + 1, **{key: float(curve[step]) for key, curve in curves.items()}}
-            for step in range(test.valid_steps.shape[1])
+            for step in range(num_steps)
         ],
     )
     return output_dir / f"{stem}.csv"

@@ -156,6 +156,7 @@ class TrajectoryDataset(Dataset):
                 array = np.asarray(group[key])
             preloaded_arrays[key] = array
         self._preloaded_arrays = preloaded_arrays
+        self._group = None
 
     def _read_for_index(self, key: str, index: int) -> np.ndarray:
         if self._preloaded_arrays is not None and key in self._preloaded_arrays:
@@ -379,8 +380,12 @@ def build_training_dataloaders(
     validation_episode_limit = int(config.spatial_model.training.max_validation_episodes)
     if 0 < validation_episode_limit < len(validation_dataset):
         validation_dataset = Subset(validation_dataset, range(validation_episode_limit))
-    num_loader_workers = max(0, int(config.spatial_model.training.num_workers))
-    persistent_workers = num_loader_workers > 0 and preload_to_memory
+    # Preloaded datasets already live in host RAM; spawning workers would pickle and duplicate
+    # the entire in-memory array dict across every worker process.
+    num_loader_workers = (
+        0 if preload_to_memory else max(0, int(config.spatial_model.training.num_workers))
+    )
+    persistent_workers = num_loader_workers > 0
     pin_memory = torch.cuda.is_available()
     shuffle_generator = (
         None if shuffle_seed is None else torch.Generator().manual_seed(int(shuffle_seed))
@@ -405,7 +410,7 @@ def build_training_dataloaders(
         shuffle=False,
         num_workers=num_loader_workers,
         pin_memory=pin_memory,
-        persistent_workers=persistent_workers,
+        persistent_workers=False,
         collate_fn=collate_episodes,
         **spawned_worker_kwargs(num_loader_workers),
     )
