@@ -136,7 +136,8 @@ def _uses_no_weight_decay(
 ) -> bool:
     if id(parameter) in no_decay_module_parameter_ids:
         return True
-    if parameter_name == "bias" or parameter_name.endswith(".bias"):
+    leaf_name = parameter_name.rsplit(".", 1)[-1]
+    if leaf_name == "bias" or leaf_name.startswith("bias_"):
         return True
     return parameter_name.endswith(NO_DECAY_PARAMETER_NAME_SUFFIXES)
 

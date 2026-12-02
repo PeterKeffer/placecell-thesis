@@ -35,8 +35,12 @@ JOB_KIND_KEYS = {
 }
 
 
+def cli_argv(arguments: tuple[str, ...], python: str) -> list[str]:
+    return [python, "-u", "-m", "placecell_research.launch.cli", *arguments]
+
+
 def cli_command(arguments: tuple[str, ...], python: str) -> str:
-    return shlex.join([python, "-u", "-m", "placecell_research.launch.cli", *arguments])
+    return shlex.join(cli_argv(arguments, python))
 
 
 def marker_path(state_dir: Path, step: Step) -> Path:
@@ -61,15 +65,15 @@ def run_locally(
         if _is_done(state_dir, step):
             echo(f"{label}: done, skipped")
             continue
-        commands = [cli_command(arguments, sys.executable) for arguments in step.commands()]
+        command_argvs = [cli_argv(arguments, sys.executable) for arguments in step.commands()]
         if dry_run:
             echo(f"{label} ({step.kind})")
-            for command in commands:
-                echo(f"  {command}")
+            for argv in command_argvs:
+                echo(f"  {shlex.join(argv)}")
             continue
         echo(f"{label}: running")
-        for command in commands:
-            completed = subprocess.run(shlex.split(command), cwd=repo_root, check=False)
+        for argv in command_argvs:
+            completed = subprocess.run(argv, cwd=repo_root, check=False)
             if completed.returncode != 0:
                 echo(
                     f"{label}: failed with exit code {completed.returncode}. Fix the cause and "
@@ -167,7 +171,10 @@ def submit_to_slurm(
     }
     lane_tails: dict[tuple[bool, int], str] = {}
     lane_sizes: dict[tuple[bool, int], int] = {}
-    for job in jobs.values():
+    for job in sorted(
+        jobs.values(),
+        key=lambda item: (int(item.job_id) if item.job_id.isdigit() else 0, item.job_id),
+    ):
         lane_tails[(job.gpu, job.lane)] = job.job_id
         lane_sizes[(job.gpu, job.lane)] = lane_sizes.get((job.gpu, job.lane), 0) + 1
     script_dir = state_dir / ("dry_run_scripts" if dry_run else "slurm_scripts")

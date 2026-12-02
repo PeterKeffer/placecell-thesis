@@ -161,10 +161,11 @@ def _write_archive_in_niced_child(artifact_dir: Path) -> None:
 
 
 def _archive_child_entry_point(artifact_dir: str) -> None:
-    try:
-        os.nice(_ARCHIVE_NICENESS)
-    except OSError as error:
-        print(f"{_LOG_PREFIX} could not lower archive niceness ({error})", flush=True)
+    if hasattr(os, "nice"):
+        try:
+            os.nice(_ARCHIVE_NICENESS)
+        except OSError as error:
+            print(f"{_LOG_PREFIX} could not lower archive niceness ({error})", flush=True)
     create_dataset_archive(Path(artifact_dir))
 
 

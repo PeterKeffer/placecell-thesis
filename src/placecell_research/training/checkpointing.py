@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import random
@@ -12,6 +11,16 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None  # type: ignore[assignment]
 
 import numpy as np
 import torch
@@ -55,15 +64,46 @@ _INCOMPLETE_RUN_STATUSES = {
 }
 
 
+def _acquire_file_lock(lock_handle: Any, *, non_blocking: bool = False) -> None:
+    if fcntl is not None:
+        operation = fcntl.LOCK_EX | (fcntl.LOCK_NB if non_blocking else 0)
+        fcntl.flock(lock_handle, operation)
+        return
+    if msvcrt is not None:  # pragma: no cover - Windows
+        lock_handle.seek(0, os.SEEK_END)
+        if lock_handle.tell() == 0:
+            lock_handle.write("\0")
+            lock_handle.flush()
+        lock_handle.seek(0)
+        mode = msvcrt.LK_NBLCK if non_blocking else msvcrt.LK_LOCK
+        try:
+            msvcrt.locking(lock_handle.fileno(), mode, 1)
+        except OSError as exc:
+            if non_blocking:
+                raise BlockingIOError(str(exc)) from exc
+            raise
+        return
+    raise RuntimeError("No file locking implementation is available on this platform.")
+
+
+def _release_file_lock(lock_handle: Any) -> None:
+    if fcntl is not None:
+        fcntl.flock(lock_handle, fcntl.LOCK_UN)
+        return
+    if msvcrt is not None:  # pragma: no cover - Windows
+        lock_handle.seek(0)
+        msvcrt.locking(lock_handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+
 @contextmanager
 def hold_recovery_checkpoint_lock(checkpoint_dir: Path) -> Iterator[None]:
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     lock_handle = (checkpoint_dir / _RECOVERY_LOCK_FILE_NAME).open("a+")
-    fcntl.flock(lock_handle, fcntl.LOCK_EX)
+    _acquire_file_lock(lock_handle, non_blocking=False)
     try:
         yield
     finally:
-        fcntl.flock(lock_handle, fcntl.LOCK_UN)
+        _release_file_lock(lock_handle)
         lock_handle.close()
 
 
@@ -134,7 +174,7 @@ def claim_latest_compatible_recovery_checkpoint(
             continue
         try:
             try:
-                fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _acquire_file_lock(lock_handle, non_blocking=True)
             except BlockingIOError:
                 continue
             refreshed_candidates = _compatible_recovery_checkpoints(
@@ -147,12 +187,12 @@ def claim_latest_compatible_recovery_checkpoint(
                 None,
             )
             if refreshed is None:
-                fcntl.flock(lock_handle, fcntl.LOCK_UN)
+                _release_file_lock(lock_handle)
                 continue
             try:
                 yield refreshed
             finally:
-                fcntl.flock(lock_handle, fcntl.LOCK_UN)
+                _release_file_lock(lock_handle)
             return
         finally:
             lock_handle.close()

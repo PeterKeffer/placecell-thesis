@@ -247,7 +247,6 @@ def train_model(
     best_validation_loss_path: Path | None = None
     last_path: Path | None = None
     final_metrics: dict[str, float] = {}
-    latest_evaluation_metrics: dict[str, float] | None = None
 
     if loop_config.resume_checkpoint is not None and loop_config.resume_policy != "fresh":
         restore_training_state = loop_config.resume_policy == "weights_and_optimizer"
@@ -276,10 +275,7 @@ def train_model(
             best_validation_loss_path = (
                 validation_candidate if validation_candidate.exists() else None
             )
-        elif loop_config.resume_policy == "weights_only":
-            step_count = checkpoint_state.step
 
-    progress_step_offset = step_count if loop_config.resume_policy == "weights_only" else 0
     steps_per_batch = _optimizer_steps_per_batch(
         loop_config.training,
         loop_config.sequence_length,
@@ -294,7 +290,7 @@ def train_model(
     if loop_config.progress_callback is not None:
         loop_config.progress_callback(
             ProgressUpdate(
-                completed=step_count - progress_step_offset,
+                completed=step_count,
                 total=total_steps,
                 elapsed_seconds=perf_counter() - started_at,
                 unit_name="optimizer_steps",
@@ -412,7 +408,7 @@ def train_model(
                 if loop_config.progress_callback is not None:
                     loop_config.progress_callback(
                         ProgressUpdate(
-                            completed=step_count - progress_step_offset,
+                            completed=step_count,
                             total=total_steps,
                             elapsed_seconds=perf_counter() - started_at,
                             unit_name="optimizer_steps",
@@ -423,6 +419,7 @@ def train_model(
         final_metrics = _materialize_metric_means(epoch_metric_sums, epoch_metric_counts)
         final_metrics["epoch"] = float(epoch)
         selection_metrics = dict(final_metrics)
+        should_update_selector = True
         if evaluate_fn is not None:
             should_run_evaluation = epoch == start_epoch or epoch in evaluation_epoch_set
             if should_run_evaluation:
@@ -432,12 +429,18 @@ def train_model(
                     built_objectives.objectives,
                     validation_loader,
                 )
-                latest_evaluation_metrics = dict(validation_metrics)
                 final_metrics.update(validation_metrics)
                 selection_metrics.update(validation_metrics)
-            elif latest_evaluation_metrics is not None:
-                selection_metrics.update(latest_evaluation_metrics)
-        decisions = selector.update(selection_metrics)
+            else:
+                should_update_selector = False
+        if should_update_selector:
+            decisions = selector.update(selection_metrics)
+        else:
+            decisions = {
+                "save_best_primary": False,
+                "save_best_validation_loss": False,
+                "save_last": selector.config.save_last,
+            }
 
         def save_training_checkpoint(
             path: Path,

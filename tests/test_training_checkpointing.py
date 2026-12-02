@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import random
@@ -17,6 +16,7 @@ from placecell_research.spatial_model.loading import select_place_model_checkpoi
 from placecell_research.stages.train_place_model import (
     _place_model_resume_fingerprint_payload,
 )
+from placecell_research.training import checkpointing
 from placecell_research.training.checkpointing import (
     capture_rng_state,
     claim_latest_compatible_recovery_checkpoint,
@@ -386,19 +386,19 @@ def test_auto_resume_claim_revalidates_manifest_after_acquiring_lock(
     manifest_path = (
         run_root / "by_id" / "finished_during_discovery" / "manifests" / "run_manifest.json"
     )
-    real_flock = fcntl.flock
+    real_acquire = checkpointing._acquire_file_lock
     manifest_completed = False
 
-    def complete_before_lock(lock_handle, operation):
+    def complete_before_lock(lock_handle, *, non_blocking: bool = False):
         nonlocal manifest_completed
-        if operation & fcntl.LOCK_NB and not manifest_completed:
+        if non_blocking and not manifest_completed:
             manifest = json.loads(manifest_path.read_text())
             manifest["status"] = "completed"
             manifest_path.write_text(json.dumps(manifest))
             manifest_completed = True
-        return real_flock(lock_handle, operation)
+        return real_acquire(lock_handle, non_blocking=non_blocking)
 
-    monkeypatch.setattr(fcntl, "flock", complete_before_lock)
+    monkeypatch.setattr(checkpointing, "_acquire_file_lock", complete_before_lock)
     with claim_latest_compatible_recovery_checkpoint(
         run_root,
         resume_fingerprint="matching",

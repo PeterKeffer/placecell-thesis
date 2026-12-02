@@ -156,7 +156,9 @@ def run(config_path: Path, overrides: list[str]) -> dict[str, str]:
     )
     model = build_vision_model(vision_config, tuple(int(value) for value in sample_rgb.shape[1:]))
     if not isinstance(model, torch.nn.Identity):
-        checkpoint = torch.load(encoder_artifact.path / "weights.pt", map_location="cpu")
+        checkpoint = torch.load(
+            encoder_artifact.path / "weights.pt", map_location="cpu", weights_only=True
+        )
         model.load_state_dict(checkpoint["model_state_dict"])
     device = resolve_device(config.encoding.device)
     read_workers = (

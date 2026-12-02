@@ -346,6 +346,13 @@ def build_plan(
         f"{roots.measures_dir}/summary.csv",
     )
     extra_summaries: tuple[tuple[str, ...], ...] = ()
+    if not measures_steps and not navigation_steps:
+        requested = ", ".join(only) if only else "all conditions"
+        seeds_text = ", ".join(str(seed) for seed in requested_seeds)
+        raise ValueError(
+            f"No reproduction jobs match selection ({requested}) with seeds [{seeds_text}]. "
+            "Single-seed thesis conditions only run seed 42."
+        )
     if navigation_steps:
         policies = f"{roots.navigation_dir}/policies.csv"
         steps.append(

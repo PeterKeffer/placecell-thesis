@@ -603,7 +603,7 @@ def train_vision_model(
         )
     model = model.to(device)
     if resume_checkpoint is not None:
-        state = torch.load(resume_checkpoint, map_location="cpu")
+        state = torch.load(resume_checkpoint, map_location="cpu", weights_only=True)
         model.load_state_dict(state["model_state_dict"])
     optimizer = torch.optim.Adam(model.parameters(), lr=config.learning_rate)
     data_loader_num_workers = int(config.data_loader_num_workers)

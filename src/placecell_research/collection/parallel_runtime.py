@@ -50,20 +50,27 @@ def _terminate_collection_process(process: Any) -> None:
     if process.exitcode is not None:
         process.join(timeout=0.1)
         return
-    process_group_id = int(process.pid)
-    try:
-        os.killpg(process_group_id, signal.SIGTERM)
-    except ProcessLookupError:
-        process.join(timeout=0.1)
+    if hasattr(os, "killpg") and hasattr(signal, "SIGKILL"):
+        process_group_id = int(process.pid)
+        try:
+            os.killpg(process_group_id, signal.SIGTERM)
+        except ProcessLookupError:
+            process.join(timeout=0.1)
+            return
+        process.join(timeout=1.0)
+        if process.exitcode is not None:
+            return
+        try:
+            os.killpg(process_group_id, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        process.join(timeout=1.0)
         return
+    process.terminate()
     process.join(timeout=1.0)
-    if process.exitcode is not None:
-        return
-    try:
-        os.killpg(process_group_id, signal.SIGKILL)
-    except ProcessLookupError:
-        return
-    process.join(timeout=1.0)
+    if process.exitcode is None:
+        process.kill()
+        process.join(timeout=1.0)
 
 
 def _stop_parallel_workers(active_workers: dict[int, _ParallelCollectionWorker]) -> None:
@@ -135,7 +142,7 @@ def _collect_episode_batch_worker(
     episode_seeds: list[int],
     startup_delay_seconds: float,
 ) -> None:
-    if mp.parent_process() is not None:
+    if mp.parent_process() is not None and hasattr(os, "setsid"):
         os.setsid()
     try:
 

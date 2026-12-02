@@ -429,7 +429,7 @@ class WallGapAsymLarge(MiniWorldEnv, utils.EzPickle):
                     selected_bounds.append(self.allowed_spawn_bounds_by_name[region_name])
                 elif region_name in self.full_room_bounds_by_name:
                     selected_bounds.append(self.full_room_bounds_by_name[region_name])
-            if not selected_bounds:
+            if not self.spawn_regions:
                 selected_bounds = list(self.full_room_bounds_by_name.values())
             if not selected_bounds:
                 raise ValueError(

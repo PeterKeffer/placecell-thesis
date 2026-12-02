@@ -40,9 +40,11 @@ class SeedBundle:
 
 
 def seed_everything(seed: int) -> None:
-    """Set Python, NumPy, and Torch random state."""
+    """Set Python, NumPy, and Torch random state across CPU, CUDA, and MPS."""
     random.seed(seed)
     np.random.seed(seed)
     torch.random.default_generator.manual_seed(seed)
     if torch.cuda.is_available():
-        torch.cuda.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+    if torch.backends.mps.is_available():
+        torch.mps.manual_seed(seed)
