@@ -68,8 +68,12 @@ def _check_python(report: _Report) -> None:
     import placecell_research
 
     version = platform.python_version()
-    status = "OK" if sys.version_info >= (3, 11) else "FAIL"
-    report.line(status, "python", f"{version} at {sys.executable}")
+    supported = (3, 11) <= sys.version_info < (3, 13)
+    status = "OK" if supported else "FAIL"
+    detail = f"{version} at {sys.executable}"
+    if not supported:
+        detail += " (requires >=3.11,<3.13)"
+    report.line(status, "python", detail)
     report.line("OK", "package", str(Path(placecell_research.__file__).parent))
     snapshot = os.environ.get("PLACECELL_CODE_SNAPSHOT", "")
     if snapshot:
@@ -160,7 +164,11 @@ def _check_miniworld(report: _Report, render: bool) -> None:
     if sys.platform.startswith("linux"):
         egl = [
             path
-            for path in ("/usr/lib64/libEGL.so.1", "/usr/lib/x86_64-linux-gnu/libEGL.so.1")
+            for path in (
+                "/usr/lib64/libEGL.so.1",
+                "/usr/lib/x86_64-linux-gnu/libEGL.so.1",
+                "/usr/lib/aarch64-linux-gnu/libEGL.so.1",
+            )
             if Path(path).is_file()
         ]
         detail = egl[0] if egl else "no system libEGL.so.1; set PLACECELL_EGL_LIBRARY"
@@ -195,11 +203,17 @@ def _check_write_access(report: _Report) -> None:
         return
     for folder in ("artifacts", "runs"):
         target = repo_root / folder
+        exists_or_link = target.exists() or target.is_symlink()
+        probe_dir = target if exists_or_link else repo_root
         try:
-            target.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=target):
+            if target.is_symlink() and not target.exists():
+                raise FileNotFoundError(f"{target} is a broken symlink")
+            if target.exists() and not target.is_dir():
+                raise NotADirectoryError(f"{target} is not a directory")
+            with tempfile.NamedTemporaryFile(dir=probe_dir):
                 pass
-            report.line("OK", folder, f"writable: {target}")
+            suffix = "" if target.exists() else " (will be created on first run)"
+            report.line("OK", folder, f"writable: {target}{suffix}")
         except OSError as exc:
             report.line("FAIL", folder, f"not writable: {target} ({exc})")
     free_gb = shutil.disk_usage(repo_root).free / 1e9

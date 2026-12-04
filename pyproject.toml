@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "placecell-research"
 version = "0.1.0"
 description = "Place-cell-like codes from self-supervised prediction in simulated navigation"
+readme = "README.md"
 requires-python = ">=3.11,<3.13"
 license = {text = "MIT"}
 authors = [{name = "Peter Keffer"}]
@@ -39,6 +40,9 @@ dev = ["pytest", "ruff"]
 
 [project.scripts]
 pc = "placecell_research.launch.cli:main"
+
+[project.urls]
+Repository = "https://github.com/PeterKeffer/placecell-thesis"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

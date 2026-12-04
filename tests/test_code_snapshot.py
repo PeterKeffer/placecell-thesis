@@ -343,6 +343,8 @@ def test_submit_remote_slurm_job_escape_hatch_skips_the_snapshot(monkeypatch) ->
 
 def test_default_rsync_excludes_protect_remote_snapshots() -> None:
     assert f"/{code_snapshot.SNAPSHOT_DIR_NAME}/" in remote_run.DEFAULT_RSYNC_EXCLUDES
+    for pattern in ("/place_cells_run/", "*.egg-info/", "/venv/", "dist/", "build/"):
+        assert pattern in remote_run.DEFAULT_RSYNC_EXCLUDES
 
 
 def test_run_record_provenance_records_the_snapshot_the_job_imported(monkeypatch) -> None:

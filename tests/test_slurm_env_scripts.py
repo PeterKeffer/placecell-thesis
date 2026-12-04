@@ -157,3 +157,15 @@ def test_setup_script_dry_run_prints_every_step_and_runs_none(tmp_path: Path) ->
     for fragment in ("create -y -p", "pip install torch", "pip install -e", "doctor"):
         assert fragment in output
     assert not prefix.exists()
+
+
+@pytest.mark.parametrize("flag", ["--site", "--prefix", "--env", "--gpu", "--torch-index"])
+def test_setup_script_rejects_missing_option_value_cleanly(tmp_path: Path, flag: str) -> None:
+    completed = _bash(
+        f"bash {REPO_ROOT / 'scripts' / 'setup_env.sh'} {flag}",
+        tmp_path,
+        PATH="/usr/bin:/bin",
+    )
+    assert completed.returncode == 2
+    assert f"Option {flag} requires a value." in completed.stderr
+    assert "unbound variable" not in completed.stderr

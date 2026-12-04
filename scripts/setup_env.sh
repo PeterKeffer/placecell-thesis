@@ -36,13 +36,21 @@ Package versions are pinned to the tested set in constraints.txt.
 USAGE
 }
 
+require_option_value() {
+  if [[ "$2" -lt 2 ]]; then
+    echo "Option $1 requires a value." >&2
+    usage >&2
+    exit 2
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --site) SITE_NAME="$2"; shift 2 ;;
-    --prefix) CONDA_INSTALL_PREFIX="$2"; shift 2 ;;
-    --env) ENV_NAME="$2"; shift 2 ;;
-    --gpu) GPU_MODE="$2"; shift 2 ;;
-    --torch-index) TORCH_INDEX_URL="$2"; shift 2 ;;
+    --site) require_option_value "$1" "$#"; SITE_NAME="$2"; shift 2 ;;
+    --prefix) require_option_value "$1" "$#"; CONDA_INSTALL_PREFIX="$2"; shift 2 ;;
+    --env) require_option_value "$1" "$#"; ENV_NAME="$2"; shift 2 ;;
+    --gpu) require_option_value "$1" "$#"; GPU_MODE="$2"; shift 2 ;;
+    --torch-index) require_option_value "$1" "$#"; TORCH_INDEX_URL="$2"; shift 2 ;;
     --no-doctor) RUN_DOCTOR=0; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;

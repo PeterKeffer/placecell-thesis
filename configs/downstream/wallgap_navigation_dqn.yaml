@@ -1,3 +1,4 @@
+# Base template inherited by configs/thesis/navigation/dqn_*.yaml (which supply models.place_model_artifact_id).
 name: wallgap_navigation_dqn
 seed: 7
 
@@ -54,6 +55,6 @@ preview:
   save_trajectory_summary: false
 
 tracking:
-  wandb_mode: offline
+  wandb_mode: disabled
   study_name: downstream
   tags: [downstream, dqn]

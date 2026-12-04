@@ -9,7 +9,7 @@ if [[ "${PLACECELL_REQUESTED_GPUS:-0}" -gt 0 ]]; then
   export __EGL_VENDOR_LIBRARY_FILENAMES="${__EGL_VENDOR_LIBRARY_FILENAMES:-/usr/share/glvnd/egl_vendor.d/10_nvidia.json}"
   PLACECELL_EGL_LIBRARY="${PLACECELL_EGL_LIBRARY:-}"
   if [[ -z "${PLACECELL_EGL_LIBRARY}" ]]; then
-    for _placecell_egl_candidate in /usr/lib64/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libEGL.so.1; do
+    for _placecell_egl_candidate in /usr/lib64/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/aarch64-linux-gnu/libEGL.so.1; do
       if [[ -f "${_placecell_egl_candidate}" ]]; then
         PLACECELL_EGL_LIBRARY="${_placecell_egl_candidate}"
         break
