@@ -27,7 +27,9 @@ flowchart LR
 Want to read or run the baseline without learning the full package? [`minimal/place_cells.py`](minimal/place_cells.py)
 contains the entire pipeline from top to bottom—WallGap environment, random walk, autoencoder,
 encoder with $k$-winners competition, predictor, EMA target encoder, losses, training loop, and
-core measures. It only needs `torch`, `numpy`, `gymnasium`, `miniworld==2.1.0`, and `matplotlib`.
+core measures. It only needs `torch`, `numpy`, `gymnasium`, `miniworld==2.1.0`, `pyglet==1.5.31`,
+and `matplotlib` (pinned in `constraints.txt`). `tests/test_minimal_matches_package.py` verifies
+parity with the full package.
 
 ```bash
 python minimal/place_cells.py --smoke                # ~1 minute on a laptop
@@ -36,17 +38,19 @@ python minimal/place_cells.py --condition winners_5  # thesis condition at full 
 
 - **Printed metrics:** linear position decoding RMSE, mean spatial information above the shift
   null, and fraction of silent units.
-- **Saved outputs (`--output-dir`, default `place_cells_run/`):** `rate_maps.png` (top 16 units),
-  `rate_maps_all.png` (all units), `activity_episode.png` (activity along one test episode),
-  `training_curves.png`, `rate_maps.npz` (rate maps, occupancy, and per-unit measures), and the
-  collected episodes.
+- **Saved outputs (`--output-dir`, default `place_cells_run/`):** `episodes/` (collected episodes),
+  `rate_maps.png` (top 16 units), `rate_maps_all.png` (all units), `activity_episode.png` (activity
+  along one test episode), `training_curves.png`, and `rate_maps.npz` (rate maps, occupancy, and
+  per-unit measures).
 - **Conditions:** `--condition` defaults to `baseline` (`configs/thesis/baseline.yaml`) and
   supports every single-model WallGap ablation (`winners_1/5/26/51/128`, `no_competition`,
   regularizer/weight-decay/EMA/prediction/motion/width/cell-type variants, `code_128`, `code_256`,
   `untrained`, `objects_removed`). Explicit CLI flags override `--condition` and `--smoke`.
 - **Full-size requirements:** one GPU, ~50 GB disk, ~32 GB RAM, and `--workers` processes
-  (default 8). On headless Linux, the script enables EGL automatically; on a cluster, source
-  `scripts/slurm/env_miniworld.sh` first for EGL library paths.
+  (default 8). On headless Linux, the script enables EGL automatically; inside a GPU batch script
+  on a cluster, set `PLACECELL_REQUESTED_GPUS=1` before sourcing `scripts/slurm/env_miniworld.sh`
+  so NVIDIA EGL library paths are configured (avoid sourcing it directly in an interactive shell
+  because it enables `set -euo pipefail` and calls `exit 1` on errors).
 
 ## Install
 
@@ -87,14 +91,15 @@ PyTorch/JAX devices, one MiniWorld frame, one museum frame, and write access.
 ## Smoke test
 
 ```bash
-pc reproduce --profile local --smoke --only baseline,no_competition,retrofitted_competition
+pc reproduce --profile local --smoke --only baseline
 pc pipeline --config configs/experiment/smoke_museum.yaml   # museum pipeline, no display needed
 pytest tests/
 ```
 
-The first command runs the full thesis chain at toy size (data, visual encoder, three models,
-stored forward passes, measures, one navigation policy, and summaries) into `smoke/` in ~10
-minutes on a laptop. Running `--smoke` without `--only` exercises all 154 smoke jobs (~90 minutes,
+The first command runs the 7-job baseline chain at toy size (data, visual encoder, model, stored
+forward pass, measures, one navigation policy, and summaries) into `smoke/`. Pass comma-separated
+names (for example `--only baseline,no_competition,retrofitted_competition`, ~10 minutes on a
+laptop) to test multiple conditions, or omit `--only` to exercise all 154 smoke jobs (~90 minutes,
 ~1.7 GB on an M-series Mac).
 
 ## How a run works

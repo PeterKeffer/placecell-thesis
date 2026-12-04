@@ -68,7 +68,8 @@ exports:
 ```
 
 > **EGL on compute nodes:** GPU nodes need system `libEGL.so.1` and the NVIDIA EGL vendor JSON
-> (set `PLACECELL_EGL_LIBRARY` if `libEGL.so.1` is outside `/usr/lib64` or `/usr/lib/x86_64-linux-gnu`).
+> (set `PLACECELL_EGL_LIBRARY` if `libEGL.so.1` is outside `/usr/lib64`,
+> `/usr/lib/x86_64-linux-gnu`, or `/usr/lib/aarch64-linux-gnu`).
 > MiniWorld jobs on CPU nodes need software Mesa in `PLACECELL_MESA_PREFIX`.
 
 ## 4. Submit and monitor jobs
