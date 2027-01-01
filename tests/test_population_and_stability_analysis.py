@@ -290,20 +290,16 @@ def test_field_stability_split_modules_share_episode_metrics(
         np.stack(representations, axis=0),
         np.stack(positions, axis=0),
     )
-    activity_chunk_passes = 0
+    computed_unit_chunks = []
     from placecell_research.analysis import field_stability
 
-    original_iter_chunks = field_stability.iter_episode_activity_sum_chunks
+    original_activity_sums = field_stability.episode_activity_sums
 
-    def counted_iter_chunks(*args, **kwargs):
-        nonlocal activity_chunk_passes
-        activity_chunk_passes += 1
-        yield from original_iter_chunks(*args, **kwargs)
+    def recorded_activity_sums(statistics, start_index, stop_index):
+        computed_unit_chunks.append((start_index, stop_index))
+        return original_activity_sums(statistics, start_index, stop_index)
 
-    monkeypatch.setattr(
-        "placecell_research.analysis.field_stability.iter_episode_activity_sum_chunks",
-        counted_iter_chunks,
-    )
+    monkeypatch.setattr(field_stability, "episode_activity_sums", recorded_activity_sums)
     config = {
         "per_episode_num_bins_x": 8,
         "per_episode_num_bins_y": 8,
@@ -318,7 +314,7 @@ def test_field_stability_split_modules_share_episode_metrics(
     FieldStabilitySummaryModule().run(analysis_input, tmp_path, analysis_settings(**config))
     FieldStabilityTrajectoriesModule().run(analysis_input, tmp_path, analysis_settings(**config))
 
-    assert activity_chunk_passes == 1
+    assert computed_unit_chunks == [(0, 2)]
 
 
 def test_field_stability_batches_episode_rate_maps(
