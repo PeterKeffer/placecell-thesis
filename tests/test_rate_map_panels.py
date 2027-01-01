@@ -4,6 +4,7 @@ import csv
 import warnings
 from pathlib import Path
 
+import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 
@@ -12,6 +13,7 @@ from placecell_research.analysis.base import AnalysisInput
 from placecell_research.analysis.rate_map_metrics import compute_rate_map_metric_bundle
 from placecell_research.analysis.rate_map_rendering import (
     _style_for_family,
+    draw_unit_rate_map,
     is_population_signed,
 )
 from placecell_research.analysis.rate_maps import (
@@ -19,7 +21,7 @@ from placecell_research.analysis.rate_maps import (
     RateMapPanelModule,
     _RateMapModuleBase,
 )
-from placecell_research.analysis.world_overlay import resolve_world_overlay
+from placecell_research.analysis.world_overlay import WorldOverlay, resolve_world_overlay
 
 
 def test_orient_topdown_yaxis_inverts_only_for_y_down():
@@ -368,7 +370,7 @@ def test_rate_map_module_writes_summary_panel_grid_and_field_reliability(
     assert result.per_unit_metrics["mean_bin_consistency"].shape == (3,)
     assert result.per_unit_metrics["split_half_rate_map_correlation"].shape == (3,)
     assert float(result.per_unit_metrics["field_count"][0]) >= 1.0
-    assert result.metadata["rate_map_colormap_mode"] == "reds"
+    assert result.metadata["rate_map_colormap_mode"] == "activity"
     assert result.metadata["per_bin_cv_min_episodes"] == 3
     assert (
         result.metadata["rate_map_panel_reliability_metric"] == "quantile_thresholded_reliability"
@@ -911,7 +913,10 @@ def test_population_colormap_family_and_palette() -> None:
     assert is_population_signed(positive_rate_map) is False
     assert is_population_signed(negligible_negative) is False
 
-    assert _style_for_family(positive_rate_map, is_signed=False, colormap_mode="reds")[0] == "Reds"
+    assert (
+        _style_for_family(positive_rate_map, is_signed=False, colormap_mode="activity")[0]
+        == "placecell_activity"
+    )
     assert (
         _style_for_family(positive_rate_map, is_signed=False, colormap_mode="inferno")[0]
         == "inferno"
@@ -1125,31 +1130,19 @@ def test_agg_safe_dpi_clamps_tall_summary_panel(tmp_path):
     plt.close(overflowing)
 
 
-def test_heading_overlay_spatial_axis_flips_for_y_down():
-    """Regression: the heading rate-map overlay must invert y on y-down (jaxenstein) backends."""
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    from placecell_research.analysis.heading_rate_map_overlay import _style_spatial_axis
-    from placecell_research.analysis.world_overlay import WorldOverlay
-
-    bounds = ((0.0, 10.0), (0.0, 25.0))
-
+@pytest.mark.parametrize(
+    ("y_down", "expected_y_limits"), [(True, (25.0, 0.0)), (False, (0.0, 25.0))]
+)
+def test_unit_rate_map_axis_flips_for_y_down(y_down, expected_y_limits) -> None:
+    """Regression: unit rate maps must invert y on y-down (jaxenstein) backends."""
     figure, axis = plt.subplots()
-    _style_spatial_axis(
-        axis, bounds, WorldOverlay("env", (), y_down=True), x_label="x", y_label="y"
+    draw_unit_rate_map(
+        axis,
+        np.ones((5, 4), dtype=np.float32),
+        bounds=((0.0, 10.0), (0.0, 25.0)),
+        world_overlay=WorldOverlay("env", (), y_down=y_down),
     )
-    assert axis.get_ylim() == (25.0, 0.0)
-    plt.close(figure)
-
-    figure, axis = plt.subplots()
-    _style_spatial_axis(
-        axis, bounds, WorldOverlay("env", (), y_down=False), x_label="x", y_label="y"
-    )
-    assert axis.get_ylim() == (0.0, 25.0)
-    plt.close(figure)
+    assert axis.get_ylim() == expected_y_limits
 
 
 def test_field_traversal_reliability_counts_traversals_and_hits() -> None:

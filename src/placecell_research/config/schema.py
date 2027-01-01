@@ -1381,6 +1381,9 @@ class AnalysisConfig:
     head_direction_active_threshold_fraction: float | None = Field(default=None, ge=0.0, le=1.0)
     head_direction_min_fire_rate: float = Field(default=0.01, ge=0.0, le=1.0)
 
+    field_crossings_num_units: int = Field(default=8, ge=1)
+    code_resolution_min_samples_per_half: int = Field(default=20, ge=1)
+
     place_field_overlay_active_threshold: float = 0.0
     place_field_overlay_max_cells: int = Field(default=20, ge=0)
     place_field_overlay_max_frames: int = Field(default=240, ge=1)

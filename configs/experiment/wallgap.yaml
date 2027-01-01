@@ -100,6 +100,8 @@ analysis:
         - neighborhood_preservation
         - confounds
         - place_field_overlay
+        - field_crossings
+        - code_resolution
     predictor_place_cells:
       modules:
         - rate_map_fields

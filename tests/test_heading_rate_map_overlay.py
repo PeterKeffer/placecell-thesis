@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from placecell_research.analysis.base import AnalysisInput
 from placecell_research.analysis.heading_rate_map_overlay import (
@@ -79,11 +80,25 @@ def test_heading_rate_map_overlay_metrics_expose_corridor_and_support(analysis_s
     assert metrics.heading_bin_rates.shape == (2, 16)
     assert metrics.heading_bin_occupancy.shape == (16,)
     assert float(metrics.heading_bin_occupancy.sum()) == 400.0
-    assert metrics.local_preferred_heading.shape == (2, 5, 5)
-    assert metrics.local_support_fraction.shape == (2, 5, 5)
     assert metrics.activation_corridor_deg[0] < metrics.activation_corridor_deg[1]
     assert metrics.peak_to_mean[0] > metrics.peak_to_mean[1]
-    assert metrics.local_support_fraction[0, 2, 2] == 1.0
+    assert metrics.heading_support_fraction[0] == 1.0
+    assert metrics.preferred_heading_rad[0] == pytest.approx(np.pi / 2.0, abs=1e-3)
+
+
+def test_preferred_heading_points_where_a_miniworld_agent_faces_on_the_map(
+    analysis_settings,
+) -> None:
+    analysis_input = _build_input()
+    analysis_input.metadata["env_id"] = "MiniWorld-WallGapAsymLarge-v0"
+
+    metrics = _compute_heading_rate_map_overlay_metrics(
+        analysis_input,
+        config=analysis_settings(**_config()),
+        bounds=((-0.5, 4.5), (-0.5, 4.5)),
+    )
+
+    assert metrics.preferred_heading_rad[0] == pytest.approx(-np.pi / 2.0, abs=1e-3)
 
 
 def test_heading_rate_map_overlay_writes_paged_figure_and_table(

@@ -111,10 +111,9 @@ class _OverlayFrameRenderer:
         self.heading_length = 0.05 * max(extent[1] - extent[0], extent[3] - extent[2])
         self.figure = plt.figure(figsize=(10.4, 6.2))
         self.figure.suptitle(
-            f"{source_name.replace('_', ' ').replace('.', ' ')} ({split_name}): "
-            "one episode as the code sees it",
+            f"Example episode: {source_name.replace('_', ' ').replace('.', ' ')} ({split_name})",
             x=0.03,
-            y=0.975,
+            y=0.95,
             ha="left",
             fontsize=13,
         )

@@ -43,6 +43,8 @@ targets:
       - confounds
       - place_field_detection
       - place_field_overlay
+      - field_crossings
+      - code_resolution
   predictor_place_cells:
     source: predictor.place_codes
     enabled: true

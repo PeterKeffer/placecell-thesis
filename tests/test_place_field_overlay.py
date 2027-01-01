@@ -3,18 +3,17 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
-from matplotlib.colors import rgb_to_hsv
 
 from placecell_research.analysis.base import AnalysisInput
 from placecell_research.analysis.place_field_overlay import (
     PlaceFieldOverlayModule,
     _active_unit_indices,
-    _assign_frame_colors,
-    _composite_active_fields,
+    _activity_raster,
     _frame_step_indices,
     _kwinners_k_from_fraction,
     _normalize_fields,
     _OverlayFrameRenderer,
+    _weighted_field_map,
 )
 
 
@@ -63,30 +62,6 @@ def test_active_unit_indices_respects_threshold_and_handles_empty() -> None:
     assert dropped == 0
 
 
-def test_assign_frame_colors_evenly_spaces_hues_for_maximum_separation() -> None:
-    colors = _assign_frame_colors(np.array([3, 1, 9, 4]))
-
-    hues = np.sort(rgb_to_hsv(colors)[:, 0])
-    np.testing.assert_allclose(hues, [0.0, 0.25, 0.5, 0.75], atol=1e-5)
-
-
-def test_assign_frame_colors_distinct_at_realistic_active_counts() -> None:
-    for active_count in (10, 20):
-        active = np.arange(active_count) * 7 + 1
-        colors = _assign_frame_colors(active)
-        assert len({tuple(np.round(color, 5)) for color in colors}) == active_count
-
-
-def test_assign_frame_colors_is_deterministic_for_the_same_active_set() -> None:
-    first = _assign_frame_colors(np.array([5, 2, 8]))
-    second = _assign_frame_colors(np.array([5, 2, 8]))
-    np.testing.assert_array_equal(first, second)
-
-
-def test_assign_frame_colors_handles_empty_active_set() -> None:
-    assert _assign_frame_colors(np.array([], dtype=np.int64)).shape == (0, 3)
-
-
 def test_normalize_fields_self_normalizes_each_unit_and_zeros_nan_and_negatives() -> None:
     rate_maps = np.array(
         [
@@ -105,41 +80,25 @@ def test_normalize_fields_self_normalizes_each_unit_and_zeros_nan_and_negatives(
     assert normalized.min() >= 0.0 and normalized.max() <= 1.0
 
 
-def test_composite_max_blend_shows_overlap_as_mixed_color() -> None:
-    field_red = np.array([[1.0, 0.0], [0.0, 0.5]], dtype=np.float32)
-    field_blue = np.array([[0.0, 1.0], [0.0, 0.5]], dtype=np.float32)
-    fields = np.stack([field_red, field_blue])
-    colors = np.array([[1, 0, 0], [0, 0, 1]], dtype=float)
-    background = np.array([0.05, 0.05, 0.05], dtype=float)
+def test_weighted_field_map_weights_fields_by_activity_relative_to_the_strongest_place() -> None:
+    fields = np.array([[[1.0, 0.0], [0.5, 0.0]], [[0.0, 1.0], [0.5, 0.0]]], dtype=np.float32)
 
-    image = _composite_active_fields(fields, colors, blend_mode="max", background=background)
+    weighted = _weighted_field_map(fields, np.array([2.0, 1.0], dtype=np.float32))
 
-    np.testing.assert_allclose(image[0, 0], [1.0, 0.05, 0.05])
-    np.testing.assert_allclose(image[0, 1], [0.05, 0.05, 1.0])
-    np.testing.assert_allclose(image[1, 1], [0.5, 0.05, 0.5])
-    np.testing.assert_allclose(image[1, 0], [0.05, 0.05, 0.05])
+    np.testing.assert_allclose(weighted, [[1.0, 0.5], [0.75, 0.0]])
 
 
-def test_composite_additive_blend_sums_overlapping_layers() -> None:
-    field_red = np.array([[0.0, 0.0], [0.0, 0.5]], dtype=np.float32)
-    field_blue = np.array([[0.0, 0.0], [0.0, 0.5]], dtype=np.float32)
-    fields = np.stack([field_red, field_blue])
-    colors = np.array([[1, 0, 0], [0, 0, 1]], dtype=float)
-
-    image = _composite_active_fields(fields, colors, blend_mode="additive", background=np.zeros(3))
-
-    np.testing.assert_allclose(image[1, 1], [0.5, 0.0, 0.5])
+def test_weighted_field_map_is_empty_without_active_units() -> None:
+    weighted = _weighted_field_map(np.zeros((0, 2, 3), dtype=np.float32), np.zeros(0))
+    np.testing.assert_array_equal(weighted, np.zeros((2, 3)))
 
 
-def test_composite_with_no_active_layers_returns_background() -> None:
-    image = _composite_active_fields(
-        np.zeros((0, 2, 3), dtype=np.float32),
-        np.zeros((0, 3), dtype=float),
-        blend_mode="max",
-        background=np.array([0.1, 0.1, 0.1], dtype=float),
-    )
-    assert image.shape == (2, 3, 3)
-    np.testing.assert_allclose(image, 0.1)
+def test_activity_raster_orders_shown_units_by_when_they_are_active() -> None:
+    episode_activity = np.array([[0.0, 9.0, 2.0], [0.0, 9.0, 1.0], [4.0, 9.0, 0.0]])
+
+    raster = _activity_raster(episode_activity, shown_units=np.array([0, 2]))
+
+    np.testing.assert_allclose(raster, [[1.0, 0.5, 0.0], [0.0, 0.0, 1.0]])
 
 
 def test_frame_step_indices_strides_long_episodes_and_keeps_endpoints() -> None:
@@ -272,24 +231,19 @@ def test_place_field_overlay_kwinners_sparsifies_dense_codes(
 
 def _renderer(positions: np.ndarray, headings: np.ndarray) -> _OverlayFrameRenderer:
     return _OverlayFrameRenderer(
-        first_composite=np.zeros((4, 4, 3), dtype=np.float32),
+        visited=np.ones((4, 4), dtype=bool),
+        raster=np.ones((2, len(positions))),
         extent=(0.0, 1.0, 0.0, 1.0),
         positions=positions,
         headings=headings,
         world_overlay=None,
         source_name="encoder",
         split_name="test",
-        total_steps=len(positions),
     )
 
 
 def _render(renderer: _OverlayFrameRenderer, step: int) -> np.ndarray:
-    return renderer.render(
-        composite_image=np.zeros((4, 4, 3), dtype=np.float32),
-        current_index=step,
-        active_unit_indices=np.array([], dtype=np.int64),
-        active_colors=np.zeros((0, 3), dtype=np.float32),
-    )
+    return renderer.render(field_map=np.zeros((4, 4)), current_index=step, active_count=0)
 
 
 def test_reused_figure_draws_the_same_frame_as_a_fresh_one() -> None:

@@ -11,6 +11,7 @@ from typing import Any
 from .band_score import BandScoreModule
 from .base import AnalysisInput, AnalysisResult
 from .border_score import BorderScoreModule
+from .code_resolution import CodeResolutionModule
 from .code_timescale import CodeTimescaleModule
 from .cognitive_map_geometry import CognitiveMapGeometryModule
 from .combined_episode_dynamics import CombinedEpisodeDynamicsModule
@@ -27,6 +28,7 @@ from .effective_dimensionality import EffectiveDimensionalityModule
 from .eigenmode_morphology import EigenmodeMorphologyModule
 from .episode_dynamics import EpisodeDynamicsModule
 from .excess_stability import ExcessStabilityModule
+from .field_crossings import FieldCrossingsModule
 from .field_stability import (
     FieldStabilityMetricsModule,
     FieldStabilitySummaryModule,
@@ -108,6 +110,8 @@ ANALYSIS_MODULES = {
     "spatial_code_type": SpatialCodeTypeModule,
     "head_direction_tuning": HeadDirectionTuningModule,
     "heading_rate_map_overlay": HeadingRateMapOverlayModule,
+    "field_crossings": FieldCrossingsModule,
+    "code_resolution": CodeResolutionModule,
     "gridness": GridnessModule,
     "per_episode_gridness": PerEpisodeGridnessModule,
     "per_episode_rate_maps": PerEpisodeRateMapsModule,

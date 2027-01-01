@@ -120,19 +120,19 @@ def draw_heading_arrow(
     positions: np.ndarray,
     headings: np.ndarray | None,
     current_index: int,
-) -> plt.Artist | None:
+) -> None:
     if headings is None or current_index >= len(headings):
-        return None
+        return
     heading_value = float(headings[current_index])
     if not np.isfinite(heading_value):
-        return None
+        return
     span = np.ptp(positions, axis=0)
     arrow_length = max(float(np.max(span)) * 0.06, 0.2)
     origin_x = float(positions[current_index, 0])
     origin_y = float(positions[current_index, 1])
     delta_x = float(np.cos(heading_value) * arrow_length)
     delta_y = float(np.sin(heading_value) * arrow_length)
-    return axis.arrow(
+    axis.arrow(
         origin_x,
         origin_y,
         delta_x,

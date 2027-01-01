@@ -359,7 +359,7 @@ def _panel_metric_caption(
     episode_rate_map_correlations: np.ndarray,
     field_counts: np.ndarray,
 ) -> str:
-    """One-line per-unit metric caption shown below the panel rate map (option B)."""
+    """Two-line per-unit metric caption shown below the panel rate map (option B)."""
     panel_metric = _format_metric_value(
         metric_short_label, float(mean_panel_metric_inside_fields[unit_index])
     )
@@ -370,7 +370,7 @@ def _panel_metric_caption(
         f"u{int(unit_index):03d}   ·   "
         f"{_format_metric_value('SI', float(spatial_information_bits[unit_index]))}   ·   "
         f"{panel_metric}   ·   "
-        f"{supported_fraction}   ·   "
+        f"{supported_fraction}\n"
         f"split {float(split_half_correlations[unit_index]):.2f}   ·   "
         f"ep {float(episode_rate_map_correlations[unit_index]):.2f}   ·   "
         f"{_format_metric_value('fields', float(field_counts[unit_index]), precision=0)}"
@@ -622,7 +622,7 @@ def build_rate_map_grid_figure(
     figure, axes = plt.subplots(
         rows,
         columns,
-        figsize=(columns * 2.4, rows * 2.4),
+        figsize=(columns * 2.0, rows * 2.4),
         squeeze=False,
         constrained_layout=True,
     )
@@ -656,9 +656,7 @@ def build_rate_map_grid_figure(
             extent=extent,
         )
         _apply_heatmap_grid_context(axis, bounds=bounds, world_overlay=world_overlay)
-        axis.set_title(
-            f"Unit {int(unit_index)}", fontsize=9, pad=3.0, loc="left", fontweight="bold"
-        )
+        axis.set_title(f"Unit {int(unit_index)}", fontsize=9, pad=3.0, loc="left")
         if show_captions:
             axis.set_xlabel(
                 _grid_metric_caption(
@@ -691,7 +689,7 @@ def build_rate_map_grid_figure(
         plt.cm.ScalarMappable(norm=bar_norm, cmap=bar_cmap_name),
         ax=axes,
         shrink=0.4,
-        aspect=40,
+        aspect=90,
         pad=0.02,
         location="bottom",
     )

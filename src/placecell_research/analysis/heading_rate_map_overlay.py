@@ -348,8 +348,8 @@ def _render_pages(
             f"Maps: activity relative to the unit's peak, outlined at "
             f"{100.0 * field_threshold_fraction:.0f}% of it. "
             "Circles: mean activity inside the outline per facing direction, relative to the best "
-            "one;\ngaps were sampled too rarely. Red bar: preferred direction, reaching the rim "
-            "at strength 1.",
+            "one;\ndark from half of it upwards, no wedge where sampled too rarely. "
+            "Red bar: preferred direction, reaching the rim at strength 1.",
             fontsize=8.5,
             color=MUTED,
         )
@@ -363,7 +363,7 @@ def _render_pages(
             _draw_field_outline(
                 map_axis, rate_maps[unit_index], bounds, threshold_fraction=field_threshold_fraction
             )
-            map_axis.set_title(f"Unit {unit_index}", fontsize=10, loc="left", fontweight="bold")
+            map_axis.set_title(f"Unit {unit_index}", fontsize=10, loc="left")
             _draw_heading_tuning(
                 figure.add_subplot(grid[2 * row + 1, column], projection="polar"),
                 unit_index,
@@ -389,13 +389,16 @@ def _draw_heading_tuning(
 ) -> None:
     """In-field activity per facing direction, oriented like the map above it."""
     normalized_rates, valid = _normalized_heading_rates(overlay, unit_index)
-    bin_indices = np.arange(normalized_rates.size + 1)
-    angles = (bin_indices + 0.5) * _TWO_PI / normalized_rates.size
-    closed_rates = np.where(valid, normalized_rates, np.nan)[bin_indices % normalized_rates.size]
-    axis.fill_between(
-        angles, 0.0, closed_rates, where=np.isfinite(closed_rates), color=TEAL, alpha=0.25, lw=0
+    bin_width = _TWO_PI / normalized_rates.size
+    in_corridor = normalized_rates[valid] >= 0.5
+    axis.bar(
+        (np.flatnonzero(valid) + 0.5) * bin_width,
+        normalized_rates[valid],
+        width=bin_width,
+        color=np.where(in_corridor, TEAL, "#9CC5BD"),
+        edgecolor="white",
+        linewidth=0.5,
     )
-    axis.plot(angles, closed_rates, color=TEAL, linewidth=1.8)
     if _has_preferred_heading(overlay, unit_index):
         preferred = overlay.preferred_heading_rad[unit_index]
         axis.plot(
