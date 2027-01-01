@@ -23,8 +23,8 @@ from placecell_research.numerics.rate_map_kernels import (
     DEFAULT_PLACE_METRIC_SETTINGS,
     PlaceMetricSettings,
     RateMapComputation,
+    batched_gridness_scores,
     compute_rate_maps,
-    gridness_score,
     gridness_summary_metrics,
     prepare_place_metric_rate_maps,
 )
@@ -224,10 +224,7 @@ def evaluate_representations(
                     min_occupancy=rate_map_min_occupancy,
                 )
             if compute_gridness:
-                gridness_scores = np.asarray(
-                    [gridness_score(rate_map) for rate_map in rate_map_result.rate_maps],
-                    dtype=np.float32,
-                )
+                gridness_scores = batched_gridness_scores(rate_map_result.rate_maps)
                 gridness_payload = gridness_summary_metrics(gridness_scores)
                 band_pass_payload = ring_metrics(rate_map_result.rate_maps)
             confound_scores = compute_available_confound_scores(

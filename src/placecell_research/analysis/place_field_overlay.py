@@ -1,4 +1,4 @@
-"""Per-step overlay of active place cells' full rate-map fields as a GIF."""
+"""Replay of one episode: the active units' fields on the map beside their activity over time."""
 
 from __future__ import annotations
 
@@ -8,28 +8,23 @@ from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
-from matplotlib import colors as mpl_colors
-from matplotlib.patches import Patch
+from matplotlib.patches import Rectangle
 
+from ..figure_style import ACTIVITY_COLORMAP, CLAY, INK, MUTED
 from .base import AnalysisInput, AnalysisResult
-from .episode_dynamics import draw_heading_arrow, select_episode_index
+from .episode_dynamics import select_episode_index
 from .figures import figure_to_rgb_array, save_gif
 from .helpers import get_or_compute_rate_maps
 from .world_overlay import (
-    POSITION_X_LABEL,
-    POSITION_Y_LABEL,
-    draw_landmarks_on_axis,
+    WorldOverlay,
     draw_world_segments_on_axis,
     finalize_arena_axis,
+    heading_on_map,
     overlay_bounds,
     resolve_world_overlay,
 )
 
 logger = logging.getLogger(__name__)
-
-_BACKGROUND_RGB = (0.05, 0.05, 0.07)
-_BLEND_MODES = ("max", "additive", "alpha")
-_GOLDEN_RATIO_CONJUGATE = 0.6180339887498949
 
 
 def _kwinners_k_from_fraction(num_units: int, k_fraction: float | None) -> int:
@@ -61,19 +56,6 @@ def _active_unit_indices(
     return ordered.astype(np.int64), dropped
 
 
-def _assign_frame_colors(active_indices: np.ndarray) -> np.ndarray:
-    """Give the active cells maximally separated hues for this frame."""
-    active_indices = np.asarray(active_indices)
-    count = active_indices.size
-    if count == 0:
-        return np.zeros((0, 3), dtype=float)
-    seed_hue = (active_indices.astype(np.float64) * _GOLDEN_RATIO_CONJUGATE) % 1.0
-    order = np.argsort(seed_hue, kind="stable")
-    hues = np.empty(count, dtype=np.float64)
-    hues[order] = np.arange(count, dtype=np.float64) / count
-    return np.array([mpl_colors.hsv_to_rgb((hue, 0.95, 1.0)) for hue in hues], dtype=float)
-
-
 def _normalize_fields(rate_maps: np.ndarray) -> np.ndarray:
     """Self-normalize each unit's rate map to its own peak; NaN and negatives become 0."""
     fields = np.nan_to_num(np.asarray(rate_maps, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
@@ -83,33 +65,18 @@ def _normalize_fields(rate_maps: np.ndarray) -> np.ndarray:
     return (fields / safe_peaks[:, None, None]).astype(np.float32)
 
 
-def _composite_active_fields(
-    normalized_fields: np.ndarray,
-    colors: np.ndarray,
-    *,
-    blend_mode: str,
-    background: np.ndarray,
-) -> np.ndarray:
-    """Blend per-cell colored field layers into one RGB image over a fixed background."""
-    background_rgb = np.asarray(background, dtype=np.float32).reshape(1, 1, 3)
-    normalized_fields = np.asarray(normalized_fields, dtype=np.float32)
-    height, width = normalized_fields.shape[1], normalized_fields.shape[2]
-    if normalized_fields.shape[0] == 0:
-        return np.broadcast_to(background_rgb, (height, width, 3)).astype(np.float32).copy()
-    colors = np.asarray(colors, dtype=np.float32)
-    layers = normalized_fields[..., None] * colors[:, None, None, :]
-    if blend_mode == "max":
-        image = np.maximum(layers.max(axis=0), background_rgb)
-    elif blend_mode == "additive":
-        image = background_rgb + layers.sum(axis=0)
-    elif blend_mode == "alpha":
-        image = np.broadcast_to(background_rgb, (height, width, 3)).astype(np.float32).copy()
-        for layer_index in range(layers.shape[0]):
-            alpha = normalized_fields[layer_index][..., None]
-            image = layers[layer_index] + image * (1.0 - alpha)
-    else:
-        raise ValueError(f"Unknown blend_mode {blend_mode!r}; expected one of {_BLEND_MODES}.")
-    return np.clip(image, 0.0, 1.0).astype(np.float32)
+def _weighted_field_map(normalized_fields: np.ndarray, activity: np.ndarray) -> np.ndarray:
+    """Activity-weighted sum of the fields, relative to its own peak."""
+    combined = np.tensordot(activity, normalized_fields, axes=1)
+    return combined / max(float(combined.max()), 1e-12)
+
+
+def _activity_raster(episode_activity: np.ndarray, shown_units: np.ndarray) -> np.ndarray:
+    """[units, steps] activity relative to each unit's peak, ordered by when the unit is active."""
+    activity = np.clip(episode_activity[:, shown_units], 0.0, None).T
+    relative = activity / np.maximum(activity.max(axis=1, keepdims=True), 1e-12)
+    mean_step = relative @ np.arange(relative.shape[1]) / np.maximum(relative.sum(axis=1), 1e-12)
+    return relative[np.argsort(mean_step, kind="stable")]
 
 
 def _frame_step_indices(episode_length: int, max_frames: int) -> np.ndarray:
@@ -122,88 +89,112 @@ def _frame_step_indices(episode_length: int, max_frames: int) -> np.ndarray:
     return np.unique(np.round(sampled).astype(np.int64))
 
 
-def _render_overlay_frame(
-    *,
-    composite_image: np.ndarray,
-    extent: tuple[float, float, float, float],
-    positions: np.ndarray,
-    headings: np.ndarray | None,
-    current_index: int,
-    active_unit_indices: np.ndarray,
-    active_colors: np.ndarray,
-    world_overlay,
-    source_name: str,
-    split_name: str,
-    step_number: int,
-    total_steps: int,
-) -> np.ndarray:
-    figure, axis = plt.subplots(figsize=(7.4, 6.6))
-    axis.imshow(
-        composite_image,
-        origin="lower",
-        extent=extent,
-        interpolation="bilinear",
-        zorder=1,
-    )
-    if world_overlay is not None:
-        draw_world_segments_on_axis(axis, world_overlay.segments, line_color="#c9c9c9")
-        draw_landmarks_on_axis(axis, world_overlay, marker_size=18.0)
-    axis.plot(
-        positions[:, 0], positions[:, 1], color="#9fb4d8", linewidth=0.8, alpha=0.30, zorder=2
-    )
-    axis.plot(
-        positions[: current_index + 1, 0],
-        positions[: current_index + 1, 1],
-        color="#e6e6e6",
-        linewidth=1.0,
-        alpha=0.55,
-        zorder=3,
-    )
-    axis.scatter(
-        positions[current_index, 0],
-        positions[current_index, 1],
-        color="#ffffff",
-        edgecolor="#000000",
-        linewidth=0.6,
-        s=46,
-        zorder=5,
-    )
-    draw_heading_arrow(axis, positions, headings, current_index)
-    finalize_arena_axis(
-        axis,
-        x_bounds=(extent[0], extent[1]),
-        y_bounds=(extent[2], extent[3]),
-        world_overlay=world_overlay,
-    )
-    axis.set_xlabel(POSITION_X_LABEL)
-    axis.set_ylabel(POSITION_Y_LABEL)
-    axis.set_title(
-        f"{source_name} active place fields ({split_name})\n"
-        f"step {step_number}/{total_steps}  ·  {active_unit_indices.size} cells on",
-        fontsize=11,
-    )
-    if active_unit_indices.size > 0:
-        legend_handles = [
-            Patch(color=active_colors[position], label=f"unit {int(unit_index)}")
-            for position, unit_index in enumerate(active_unit_indices)
-        ]
-        axis.legend(
-            handles=legend_handles,
-            loc="upper left",
-            bbox_to_anchor=(1.01, 1.0),
-            fontsize=7,
-            ncol=1 if active_unit_indices.size <= 12 else 2,
-            framealpha=0.9,
-            title="active units",
-            title_fontsize=8,
+class _OverlayFrameRenderer:
+    """Persistent figure reused across all frames of one place-field overlay GIF."""
+
+    def __init__(
+        self,
+        *,
+        visited: np.ndarray,
+        raster: np.ndarray,
+        extent: tuple[float, float, float, float],
+        positions: np.ndarray,
+        headings: np.ndarray | None,
+        world_overlay: WorldOverlay | None,
+        source_name: str,
+        split_name: str,
+    ) -> None:
+        self.visited = visited
+        self.positions = positions
+        self.headings = headings
+        self.total_steps = len(positions)
+        self.heading_length = 0.05 * max(extent[1] - extent[0], extent[3] - extent[2])
+        self.figure = plt.figure(figsize=(10.4, 6.2))
+        self.figure.suptitle(
+            f"{source_name.replace('_', ' ').replace('.', ' ')} ({split_name}): "
+            "one episode as the code sees it",
+            x=0.03,
+            y=0.975,
+            ha="left",
+            fontsize=13,
         )
-    figure.tight_layout()
-    return figure_to_rgb_array(figure)
+
+        map_axis = self.figure.add_axes((0.03, 0.05, 0.42, 0.78))
+        self.image = map_axis.imshow(
+            np.ma.masked_all(visited.shape),
+            origin="lower",
+            extent=extent,
+            cmap=ACTIVITY_COLORMAP,
+            vmin=0.0,
+            vmax=1.0,
+            interpolation="nearest",
+            zorder=1,
+        )
+        if world_overlay is not None:
+            draw_world_segments_on_axis(map_axis, world_overlay.segments, line_color=INK)
+        (self.trail_line,) = map_axis.plot([], [], color=MUTED, linewidth=1.0, alpha=0.8, zorder=7)
+        (self.heading_line,) = map_axis.plot(
+            [], [], color=CLAY, linewidth=2.6, solid_capstyle="round", zorder=8
+        )
+        (self.marker,) = map_axis.plot(
+            [], [], "o", color=CLAY, markersize=8, markeredgecolor="white", zorder=9
+        )
+        finalize_arena_axis(
+            map_axis,
+            x_bounds=(extent[0], extent[1]),
+            y_bounds=(extent[2], extent[3]),
+            world_overlay=world_overlay,
+        )
+        map_axis.axis("off")
+        self.map_title = map_axis.set_title("", fontsize=10, loc="left", color=MUTED)
+
+        raster_axis = self.figure.add_axes((0.52, 0.12, 0.45, 0.71))
+        raster_axis.imshow(
+            raster,
+            aspect="auto",
+            cmap=ACTIVITY_COLORMAP,
+            vmin=0.0,
+            vmax=1.0,
+            extent=(0.0, self.total_steps, len(raster), 0.0),
+        )
+        self.future_cover = raster_axis.add_patch(
+            Rectangle((0.0, 0.0), self.total_steps, len(raster), facecolor="white", zorder=2)
+        )
+        self.now_line = raster_axis.axvline(0.0, color=CLAY, linewidth=1.3, zorder=3)
+        raster_axis.set_yticks([])
+        raster_axis.spines[:].set_visible(False)
+        raster_axis.set_xlabel("step in the episode")
+        raster_axis.set_ylabel(f"{len(raster)} units, ordered by when they are active")
+        raster_axis.set_title(
+            "Activity relative to each unit's peak", fontsize=10, loc="left", color=MUTED
+        )
+
+    def render(self, *, field_map: np.ndarray, current_index: int, active_count: int) -> np.ndarray:
+        self.image.set_data(np.ma.masked_where(~self.visited, field_map))
+        self.trail_line.set_data(*self.positions[: current_index + 1].T)
+        x, y = self.positions[current_index]
+        self.marker.set_data([x], [y])
+        if self.headings is not None:
+            heading = float(self.headings[current_index])
+            self.heading_line.set_data(
+                [x, x + self.heading_length * np.cos(heading)],
+                [y, y + self.heading_length * np.sin(heading)],
+            )
+        self.map_title.set_text(
+            f"Fields of the {active_count} active units, weighted by activity  ·  "
+            f"step {current_index + 1}/{self.total_steps}"
+        )
+        self.future_cover.set_x(current_index + 1)
+        self.now_line.set_xdata([current_index + 1] * 2)
+        return figure_to_rgb_array(self.figure, close=False)
+
+    def close(self) -> None:
+        plt.close(self.figure)
 
 
 @dataclass(slots=True)
 class PlaceFieldOverlayModule:
-    """Animate one example run, overlaying each active cell's global rate-map field."""
+    """Animate one episode: active units' fields on the map, their activity over time beside it."""
 
     name: str = "place_field_overlay"
     cost_tier: str = "standard"
@@ -217,7 +208,6 @@ class PlaceFieldOverlayModule:
         smoothing_sigma = float(config.get("smoothing_sigma", 0.3))
         min_occupancy = float(config.get("min_occupancy", 1e-6))
         active_threshold = float(config.get("place_field_overlay_active_threshold", 0.0))
-        blend_mode = str(config.get("place_field_overlay_blend_mode", "max"))
         requested_max_cells = int(config["place_field_overlay_max_cells"])
         max_frames = int(config.get("place_field_overlay_max_frames", 240))
         frame_duration = float(config["place_field_overlay_frame_duration"])
@@ -259,12 +249,11 @@ class PlaceFieldOverlayModule:
         headings = (
             None
             if analysis_input.heading is None
-            else analysis_input.heading[episode_index, :episode_length]
+            else heading_on_map(analysis_input.heading[episode_index, :episode_length], env_id)
         )
 
         frame_steps = _frame_step_indices(episode_length, max_frames)
-        frames: list[np.ndarray] = []
-        max_active_cells = 0
+        active_units_per_frame: list[np.ndarray] = []
         dropped_cell_count = 0
         for step in frame_steps:
             active_units, dropped = _active_unit_indices(
@@ -273,31 +262,36 @@ class PlaceFieldOverlayModule:
                 max_cells=effective_max_cells,
                 kwinners_k=kwinners_k,
             )
+            active_units_per_frame.append(active_units)
             dropped_cell_count += dropped
-            max_active_cells = max(max_active_cells, int(active_units.size))
-            active_colors = _assign_frame_colors(active_units)
-            composite_image = _composite_active_fields(
-                normalized_fields[active_units],
-                active_colors,
-                blend_mode=blend_mode,
-                background=np.asarray(_BACKGROUND_RGB, dtype=np.float32),
-            )
-            frames.append(
-                _render_overlay_frame(
-                    composite_image=composite_image,
-                    extent=extent,
-                    positions=positions,
-                    headings=headings,
+        max_active_cells = max(active_units.size for active_units in active_units_per_frame)
+
+        renderer = _OverlayFrameRenderer(
+            visited=np.isfinite(rate_map_result.rate_maps).any(axis=0),
+            raster=_activity_raster(
+                episode_representation, np.unique(np.concatenate(active_units_per_frame))
+            ),
+            extent=extent,
+            positions=positions,
+            headings=headings,
+            world_overlay=world_overlay,
+            source_name=analysis_input.source_name,
+            split_name=analysis_input.split_name,
+        )
+        try:
+            frames = [
+                renderer.render(
+                    field_map=_weighted_field_map(
+                        normalized_fields[active_units],
+                        episode_representation[int(step), active_units],
+                    ),
                     current_index=int(step),
-                    active_unit_indices=active_units,
-                    active_colors=active_colors,
-                    world_overlay=world_overlay,
-                    source_name=analysis_input.source_name,
-                    split_name=analysis_input.split_name,
-                    step_number=int(step) + 1,
-                    total_steps=episode_length,
+                    active_count=int(active_units.size),
                 )
-            )
+                for step, active_units in zip(frame_steps, active_units_per_frame, strict=True)
+            ]
+        finally:
+            renderer.close()
 
         if dropped_cell_count > 0 and kwinners_k > 0:
             logger.info(
@@ -339,7 +333,6 @@ class PlaceFieldOverlayModule:
             figures={"place_field_overlay_gif": gif_path},
             tables={},
             metadata={
-                "blend_mode": blend_mode,
                 "active_threshold": active_threshold,
                 "max_cells_per_frame": effective_max_cells,
                 "active_selection_mode": "kwinners" if kwinners_k > 0 else "threshold",

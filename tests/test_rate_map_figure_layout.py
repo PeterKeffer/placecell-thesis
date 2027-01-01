@@ -12,8 +12,10 @@ import matplotlib.figure
 import matplotlib.pyplot as plt
 import numpy as np
 
+from placecell_research.analysis import rate_map_export
 from placecell_research.analysis.rate_map_export import (
     _render_summary_panel,
+    _save_tight_png,
     render_support_map,
 )
 from placecell_research.analysis.rate_map_rendering import (
@@ -333,3 +335,65 @@ def test_panel_world_axis_ticks_are_round_numbers() -> None:
             assert abs(tick - round(tick)) < 1e-6, f"axis tick {tick} is not a round number"
     finally:
         plt.close(figure)
+
+
+def _panel_arguments(num_units: int) -> dict:
+    rate_maps = _fake_rate_maps(num_units=num_units)
+    return {
+        "source_name": "encoder.place_codes",
+        "split_name": "test",
+        "bounds": _BOUNDS,
+        "rate_maps": rate_maps,
+        "panel_metric_maps": np.clip(rate_maps / (np.abs(rate_maps).max() + 1e-9), 0.0, 1.0),
+        "ranked_indices": np.arange(num_units),
+        "field_masks": rate_maps > rate_maps.max() * 0.5,
+        "spatial_information_bits": np.linspace(0.6, 0.2, num_units),
+        "mean_panel_metric_inside_fields": np.linspace(0.6, 0.3, num_units),
+        "panel_metric_supported_field_fraction": np.full(num_units, 0.9),
+        "split_half_correlations": np.full(num_units, 0.8),
+        "episode_rate_map_correlations": np.full(num_units, 0.2),
+        "field_counts": np.full(num_units, 2),
+        "spike_positions_by_unit": {0: np.zeros((3, 2), dtype=np.float32)},
+        "world_overlay": None,
+        "use_absolute_activations": False,
+        "mean_spatial_information_bits": 0.45,
+        "shared_color_scale": False,
+        "colormap_mode": "turbo",
+        "panel_metric_name": "quantile_thresholded_reliability",
+        "panel_metric_fill_sigma_bins": 0.0,
+        "show_spike_positions": True,
+        "title_prefix": "spatial firing summary",
+        "render_dpi": 80,
+    }
+
+
+def test_tight_png_matches_matplotlib_tight_savefig(tmp_path: Path) -> None:
+    for name, save in (
+        ("direct", lambda figure, path: _save_tight_png(figure, path, dpi=80)),
+        ("stock", lambda figure, path: figure.savefig(path, dpi=80, bbox_inches="tight")),
+    ):
+        figure, _ = _build_panel(_fake_rate_maps(num_units=3))
+        save(figure, tmp_path / f"{name}.png")
+        plt.close(figure)
+    np.testing.assert_array_equal(
+        plt.imread(tmp_path / "direct.png"), plt.imread(tmp_path / "stock.png")
+    )
+
+
+def test_pooled_clean_panel_keeps_the_callers_style(tmp_path: Path, monkeypatch) -> None:
+    """A spawned renderer must draw exactly what this process would have drawn."""
+    with matplotlib.rc_context({"font.family": "serif", "axes.linewidth": 2.0}):
+        for name, block_count in (("serial", 1), ("pooled", 2)):
+            monkeypatch.setattr(
+                rate_map_export, "render_block_count", lambda _, count=block_count: count
+            )
+            _render_summary_panel(
+                tmp_path / f"{name}.png",
+                clean_path=tmp_path / f"{name}_clean.png",
+                **_panel_arguments(2),
+            )
+    for suffix in ("", "_clean"):
+        np.testing.assert_array_equal(
+            plt.imread(tmp_path / f"serial{suffix}.png"),
+            plt.imread(tmp_path / f"pooled{suffix}.png"),
+        )

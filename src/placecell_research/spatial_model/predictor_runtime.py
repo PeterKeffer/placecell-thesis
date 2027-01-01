@@ -70,7 +70,9 @@ def context_from_inputs(
         )
         kinematics = kinematics * velocity_gain
     kinematics_transition_mask = None
-    if kinematics is not None:
+    if kinematics is not None and not all(
+        uses_implicit_transition_shift(channel) for channel in selected_kinematics_channels
+    ):
         kinematics_transition_mask = torch.tensor(
             [uses_implicit_transition_shift(channel) for channel in selected_kinematics_channels],
             device=kinematics.device,
@@ -280,6 +282,16 @@ def _hidden_layers_from_predictor_state(state: Any) -> list[Tensor]:
     return []
 
 
+def _pad_leading_zero_step(sequence: Tensor) -> Tensor:
+    """Prepend one zero timestep along dim=1 without an in-place CopySlices node."""
+    leading = torch.zeros(
+        (sequence.shape[0], 1, *sequence.shape[2:]),
+        device=sequence.device,
+        dtype=sequence.dtype,
+    )
+    return torch.cat((leading, sequence), dim=1)
+
+
 def _run_fused_predictor_sequence(
     model: PredictorStack,
     encoder_codes: Tensor,
@@ -293,20 +305,12 @@ def _run_fused_predictor_sequence(
     predictor_hidden_dim = model.components.config.predictor.output_size
     dtype = encoder_codes.dtype
     device = encoder_codes.device
-    predictor_hidden_tensor = torch.zeros(
-        batch_size, time_steps, predictor_hidden_dim, device=device, dtype=dtype
+    needed: frozenset[str] | None = getattr(model, "_training_required_representations", None)
+    need_layer_outputs = needed is None or any(
+        name.startswith("predictor.hidden_state_layer_") for name in needed
     )
-    predictor_logits_tensor = torch.zeros(
-        batch_size, time_steps, code_dim, device=device, dtype=dtype
-    )
-    predictor_pre_sparsifier_tensor = torch.zeros(
-        batch_size, time_steps, code_dim, device=device, dtype=dtype
-    )
-    predictor_codes_tensor = torch.zeros(
-        batch_size, time_steps, code_dim, device=device, dtype=dtype
-    )
+
     if previous_encoder_code is None:
-        predictor_codes_tensor[:, 0] = encoder_codes[:, 0]
         predictor_input_codes = encoder_codes
         output_start = 1
     else:
@@ -325,19 +329,32 @@ def _run_fused_predictor_sequence(
         next_state = initial_state
         if next_state is None:
             next_state = model.predictor_temporal.initial_state(batch_size, device)
+        predictor_codes_tensor = torch.zeros(
+            batch_size, time_steps, code_dim, device=device, dtype=dtype
+        )
+        if previous_encoder_code is None and time_steps > 0:
+            predictor_codes_tensor[:, 0] = encoder_codes[:, 0]
         return (
             ModuleOutputs(
                 place_codes=predictor_codes_tensor,
-                place_logits=predictor_logits_tensor,
-                pre_sparsifier=predictor_pre_sparsifier_tensor,
-                hidden_state=predictor_hidden_tensor,
+                place_logits=torch.zeros(
+                    batch_size, time_steps, code_dim, device=device, dtype=dtype
+                ),
+                pre_sparsifier=torch.zeros(
+                    batch_size, time_steps, code_dim, device=device, dtype=dtype
+                ),
+                hidden_state=torch.zeros(
+                    batch_size, time_steps, predictor_hidden_dim, device=device, dtype=dtype
+                ),
                 auxiliary={},
             ),
             next_state,
         )
     if regularizer is not None:
         predictor_inputs = regularizer.apply("predictor.input", predictor_inputs)
-    if hasattr(model.predictor_temporal, "forward_sequence_with_layer_outputs"):
+    if need_layer_outputs and hasattr(
+        model.predictor_temporal, "forward_sequence_with_layer_outputs"
+    ):
         hidden_sequence, next_state, layer_outputs = (
             model.predictor_temporal.forward_sequence_with_layer_outputs(predictor_inputs)
             if initial_state is None
@@ -366,20 +383,39 @@ def _run_fused_predictor_sequence(
     auxiliary = _sparsifier_auxiliary(model.predictor_sparsifier)
     if regularizer is not None:
         codes_sequence = regularizer.apply("predictor.output", codes_sequence)
-    predictor_hidden_tensor[:, output_start:] = hidden_sequence
-    predictor_logits_tensor[:, output_start:] = logits_sequence
-    predictor_pre_sparsifier_tensor[:, output_start:] = activated_sequence
-    predictor_codes_tensor[:, output_start:] = codes_sequence
-    for layer_index, layer_output in enumerate(layer_outputs):
-        layer_tensor = torch.zeros(
-            batch_size,
-            time_steps,
-            layer_output.shape[-1],
-            device=device,
-            dtype=dtype,
+
+    if output_start == 0:
+        predictor_codes_tensor = codes_sequence
+        predictor_hidden_tensor = (
+            hidden_sequence if needed is None or "predictor.hidden_state" in needed else None
         )
-        layer_tensor[:, output_start:] = layer_output
-        auxiliary[f"hidden_state_layer_{layer_index}"] = layer_tensor
+        predictor_logits_tensor = (
+            logits_sequence if needed is None or "predictor.place_logits" in needed else None
+        )
+        predictor_pre_sparsifier_tensor = (
+            activated_sequence if needed is None or "predictor.pre_sparsifier" in needed else None
+        )
+        for layer_index, layer_output in enumerate(layer_outputs):
+            auxiliary[f"hidden_state_layer_{layer_index}"] = layer_output
+    else:
+        predictor_codes_tensor = torch.cat((encoder_codes[:, :1], codes_sequence), dim=1)
+        predictor_hidden_tensor = (
+            _pad_leading_zero_step(hidden_sequence)
+            if needed is None or "predictor.hidden_state" in needed
+            else None
+        )
+        predictor_logits_tensor = (
+            _pad_leading_zero_step(logits_sequence)
+            if needed is None or "predictor.place_logits" in needed
+            else None
+        )
+        predictor_pre_sparsifier_tensor = (
+            _pad_leading_zero_step(activated_sequence)
+            if needed is None or "predictor.pre_sparsifier" in needed
+            else None
+        )
+        for layer_index, layer_output in enumerate(layer_outputs):
+            auxiliary[f"hidden_state_layer_{layer_index}"] = _pad_leading_zero_step(layer_output)
     return (
         ModuleOutputs(
             place_codes=predictor_codes_tensor,

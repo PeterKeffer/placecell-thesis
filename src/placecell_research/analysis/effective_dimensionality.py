@@ -34,10 +34,11 @@ class EffectiveDimensionalityModule:
                 metadata={"effective_dim_skipped": "too few samples"},
             )
         max_samples = int(config.get("geometry_max_samples", 5000))
-        rows = np.asarray(flat, dtype=np.float64)
-        if rows.shape[0] > max_samples:
-            index = np.random.default_rng(0).choice(rows.shape[0], max_samples, replace=False)
-            rows = rows[index]
+        if flat.shape[0] > max_samples:
+            index = np.random.default_rng(0).choice(flat.shape[0], max_samples, replace=False)
+            rows = np.asarray(flat[index], dtype=np.float64)
+        else:
+            rows = np.asarray(flat, dtype=np.float64)
         centered = rows - rows.mean(axis=0, keepdims=True)
         singular_values = np.linalg.svd(centered, compute_uv=False)
         eigenvalues = singular_values.astype(np.float64) ** 2

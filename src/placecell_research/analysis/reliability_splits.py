@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
+import numba
 import numpy as np
 
 from ..numerics.bin_maps import (
@@ -75,18 +77,27 @@ def _compute_global_unit_thresholds(
         )
     num_samples, num_units = flat_values.shape
     bytes_per_unit = max(1, num_samples * np.dtype(np.float64).itemsize)
-    units_per_block = max(1, _THRESHOLD_BUFFER_BYTES // bytes_per_unit)
+    units_per_block = max(1, min(32, _THRESHOLD_BUFFER_BYTES // bytes_per_unit))
+    block_ranges = [
+        (start, min(start + units_per_block, num_units))
+        for start in range(0, num_units, units_per_block)
+    ]
     thresholds = np.empty(num_units, dtype=np.float32)
-    for start in range(0, num_units, units_per_block):
-        stop = min(start + units_per_block, num_units)
-        quantile_source = np.array(flat_values[:, start:stop].T, dtype=np.float64, order="C")
-        if use_absolute_activations:
-            np.abs(quantile_source, out=quantile_source)
-        block_thresholds = (
-            np.quantile(quantile_source, np.float64(level), axis=1, overwrite_input=True) * scale
-        )
-        thresholds[start:stop] = np.maximum(block_thresholds, float(epsilon))
-        del quantile_source
+
+    def compute_blocks(block_indices: range) -> None:
+        for block_index in block_indices:
+            start, stop = block_ranges[block_index]
+            quantile_source = np.array(flat_values[:, start:stop].T, dtype=np.float64, order="C")
+            if use_absolute_activations:
+                np.abs(quantile_source, out=quantile_source)
+            block_thresholds = (
+                np.quantile(quantile_source, np.float64(level), axis=1, overwrite_input=True)
+                * scale
+            )
+            thresholds[start:stop] = np.maximum(block_thresholds, float(epsilon))
+            del quantile_source
+
+    run_over_index_blocks(len(block_ranges), compute_blocks)
     return thresholds
 
 
@@ -359,6 +370,39 @@ def _split_half_support(
     )
 
 
+@numba.njit(nogil=True)
+def _count_active_episodes_per_bin(
+    flat_values: np.ndarray,
+    episode_ids: np.ndarray,
+    spatial_bins: np.ndarray,
+    thresholds: np.ndarray,
+    use_absolute: bool,
+    unit_start: int,
+    unit_stop: int,
+    num_bins: int,
+    spike_episode_counts: np.ndarray,
+) -> None:
+    """Count distinct episodes with >=1 strong step per (unit, bin) in one sequential scan."""
+    num_steps = flat_values.shape[0]
+    tile_width = 32
+    for tile_start in range(unit_start, unit_stop, tile_width):
+        tile_stop = min(tile_start + tile_width, unit_stop)
+        width = tile_stop - tile_start
+        last_episode = np.full((width, num_bins), -1, dtype=np.int32)
+        for step in range(num_steps):
+            ep = episode_ids[step]
+            spatial_bin = spatial_bins[step]
+            for local_unit in range(width):
+                unit = tile_start + local_unit
+                value = flat_values[step, unit]
+                if use_absolute and value < 0.0:
+                    value = -value
+                if value >= thresholds[unit]:
+                    if last_episode[local_unit, spatial_bin] != ep:
+                        last_episode[local_unit, spatial_bin] = ep
+                        spike_episode_counts[unit, spatial_bin] += 1
+
+
 def compute_reliability_maps(
     representation: np.ndarray,
     position_xy: np.ndarray,
@@ -372,6 +416,7 @@ def compute_reliability_maps(
     use_absolute_activations: bool = False,
     unit_chunk_size: int = 64,
     episode_statistics: EpisodeBinStatistics | None = None,
+    precomputed_thresholds: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute per-bin firing reliability across episodes."""
     statistics = episode_statistics or prepare_episode_bin_statistics(
@@ -390,43 +435,40 @@ def compute_reliability_maps(
         )
 
     num_bins = num_bins_x * num_bins_y
-    thresholds = _compute_global_unit_thresholds(
-        statistics.flat_values,
-        threshold_mode=threshold_mode,
-        threshold_fraction=threshold_fraction,
-        threshold_quantile=threshold_quantile,
-        use_absolute_activations=use_absolute_activations,
+    thresholds = (
+        np.ascontiguousarray(precomputed_thresholds, dtype=np.float32)
+        if precomputed_thresholds is not None
+        else _compute_global_unit_thresholds(
+            statistics.flat_values,
+            threshold_mode=threshold_mode,
+            threshold_fraction=threshold_fraction,
+            threshold_quantile=threshold_quantile,
+            use_absolute_activations=use_absolute_activations,
+        )
     )
 
     spike_episode_counts = np.zeros((statistics.num_units, num_bins), dtype=np.int32)
-    num_episode_bins = statistics.num_episodes * num_bins
-    chunk_size = max(1, min(int(unit_chunk_size), statistics.num_units))
-    for start_index in range(0, statistics.num_units, chunk_size):
-        stop_index = min(start_index + chunk_size, statistics.num_units)
-        flat_chunk = statistics.flat_values[:, start_index:stop_index]
-        strong_chunk = (
-            np.abs(flat_chunk) >= thresholds[None, start_index:stop_index]
-            if use_absolute_activations
-            else flat_chunk >= thresholds[None, start_index:stop_index]
-        )
-        if not np.any(strong_chunk):
-            continue
-        step_indices, local_unit_indices = np.nonzero(strong_chunk)
-        active_codes = statistics.episode_bin_codes[step_indices] + (
-            local_unit_indices.astype(np.int64, copy=False) * num_episode_bins
-        )
-        unique_active_codes = np.unique(active_codes)
-        active_local_units = unique_active_codes // num_episode_bins
-        active_spatial_bins = unique_active_codes % num_bins
-        count_codes = active_local_units * num_bins + active_spatial_bins
-        chunk_counts = np.bincount(
-            count_codes,
-            minlength=(stop_index - start_index) * num_bins,
-        ).reshape(stop_index - start_index, num_bins)
-        spike_episode_counts[start_index:stop_index] = chunk_counts.astype(
-            np.int32,
-            copy=False,
-        )
+    episode_ids = np.ascontiguousarray(statistics.episode_bin_codes // num_bins, dtype=np.int32)
+    spatial_bins = np.ascontiguousarray(statistics.episode_bin_codes % num_bins, dtype=np.int32)
+    flat_values = statistics.flat_values
+    unit_chunks = unit_chunk_ranges(statistics.num_units, unit_chunk_size)
+
+    def count_unit_chunks(chunk_indices: range) -> None:
+        for chunk_index in chunk_indices:
+            start_index, stop_index = unit_chunks[chunk_index]
+            _count_active_episodes_per_bin(
+                flat_values,
+                episode_ids,
+                spatial_bins,
+                thresholds,
+                bool(use_absolute_activations),
+                start_index,
+                stop_index,
+                num_bins,
+                spike_episode_counts,
+            )
+
+    run_over_index_blocks(len(unit_chunks), count_unit_chunks)
 
     reliability_maps = np.full(
         (statistics.num_units, num_bins_y, num_bins_x), np.nan, dtype=np.float32
@@ -445,6 +487,147 @@ def compute_reliability_maps(
     )
 
 
+@numba.njit(nogil=True)
+def _compute_field_traversal_block(
+    flat_values: np.ndarray,
+    episode_ids: np.ndarray,
+    spatial_bins: np.ndarray,
+    segment_start: np.ndarray,
+    flat_field_masks: np.ndarray,
+    thresholds: np.ndarray,
+    use_absolute: bool,
+    minimum_traversals: int,
+    has_headings: bool,
+    sin_headings: np.ndarray,
+    cos_headings: np.ndarray,
+    num_heading_sectors: int,
+    unit_start: int,
+    unit_stop: int,
+    traversal_reliability: np.ndarray,
+    traversal_counts: np.ndarray,
+    directional_reliability: np.ndarray,
+    directional_counts: np.ndarray,
+) -> None:
+    """Stream field traversals and directional sector counts per unit with no temp arrays."""
+    num_steps = flat_values.shape[0]
+    num_bins = flat_field_masks.shape[1]
+    sector_width = (2.0 * math.pi) / num_heading_sectors
+    selection_totals = np.empty(num_heading_sectors, dtype=np.int32)
+    selection_hits = np.empty(num_heading_sectors, dtype=np.int32)
+    held_out_totals = np.empty(num_heading_sectors, dtype=np.int32)
+    held_out_hits = np.empty(num_heading_sectors, dtype=np.int32)
+
+    for unit_index in range(unit_start, unit_stop):
+        has_any_field_bin = False
+        for bin_index in range(num_bins):
+            if flat_field_masks[unit_index, bin_index]:
+                has_any_field_bin = True
+                break
+        if not has_any_field_bin:
+            continue
+
+        threshold = thresholds[unit_index]
+        if has_headings:
+            for sector in range(num_heading_sectors):
+                selection_totals[sector] = 0
+                selection_hits[sector] = 0
+                held_out_totals[sector] = 0
+                held_out_hits[sector] = 0
+
+        in_prev = False
+        num_traversals = 0
+        hit_count = 0
+        cur_hit = False
+        cur_sin = 0.0
+        cur_cos = 0.0
+        cur_ep = 0
+
+        for step in range(num_steps):
+            in_cur = flat_field_masks[unit_index, spatial_bins[step]]
+            if in_cur:
+                if (not in_prev) or segment_start[step]:
+                    if in_prev and has_headings:
+                        angle = math.atan2(cur_sin, cur_cos)
+                        sector = (
+                            int(math.floor((angle + math.pi) / sector_width)) % num_heading_sectors
+                        )
+                        if (cur_ep & 1) == 1:
+                            held_out_totals[sector] += 1
+                            if cur_hit:
+                                held_out_hits[sector] += 1
+                        else:
+                            selection_totals[sector] += 1
+                            if cur_hit:
+                                selection_hits[sector] += 1
+                    num_traversals += 1
+                    cur_hit = False
+                    cur_sin = 0.0
+                    cur_cos = 0.0
+                    cur_ep = episode_ids[step]
+                if not cur_hit:
+                    value = flat_values[step, unit_index]
+                    if use_absolute and value < 0.0:
+                        value = -value
+                    if value >= threshold:
+                        cur_hit = True
+                        hit_count += 1
+                if has_headings:
+                    cur_sin += sin_headings[step]
+                    cur_cos += cos_headings[step]
+                in_prev = True
+            else:
+                if in_prev:
+                    if has_headings:
+                        angle = math.atan2(cur_sin, cur_cos)
+                        sector = (
+                            int(math.floor((angle + math.pi) / sector_width)) % num_heading_sectors
+                        )
+                        if (cur_ep & 1) == 1:
+                            held_out_totals[sector] += 1
+                            if cur_hit:
+                                held_out_hits[sector] += 1
+                        else:
+                            selection_totals[sector] += 1
+                            if cur_hit:
+                                selection_hits[sector] += 1
+                    in_prev = False
+
+        if in_prev and has_headings:
+            angle = math.atan2(cur_sin, cur_cos)
+            sector = int(math.floor((angle + math.pi) / sector_width)) % num_heading_sectors
+            if (cur_ep & 1) == 1:
+                held_out_totals[sector] += 1
+                if cur_hit:
+                    held_out_hits[sector] += 1
+            else:
+                selection_totals[sector] += 1
+                if cur_hit:
+                    selection_hits[sector] += 1
+
+        traversal_counts[unit_index] = num_traversals
+        if num_traversals < minimum_traversals:
+            continue
+        traversal_reliability[unit_index] = hit_count / num_traversals
+        if not has_headings:
+            continue
+
+        best_sector = -1
+        best_rate = -1.0
+        for sector in range(num_heading_sectors):
+            sel_total = selection_totals[sector]
+            ho_total = held_out_totals[sector]
+            if sel_total >= minimum_traversals and ho_total >= minimum_traversals:
+                rate = selection_hits[sector] / sel_total
+                if rate > best_rate:
+                    best_rate = rate
+                    best_sector = sector
+        if best_sector >= 0:
+            directional_reliability[unit_index] = (
+                held_out_hits[best_sector] / held_out_totals[best_sector]
+            )
+            directional_counts[unit_index] = held_out_totals[best_sector]
+
+
 def compute_field_traversal_reliability(
     statistics: EpisodeBinStatistics,
     field_masks: np.ndarray,
@@ -456,6 +639,7 @@ def compute_field_traversal_reliability(
     minimum_traversals: int = 5,
     flat_headings: np.ndarray | None = None,
     num_heading_sectors: int = 8,
+    precomputed_thresholds: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Per unit: fraction of field traversals with at least one strong activation."""
     if field_masks.shape[0] != statistics.num_units:
@@ -463,97 +647,67 @@ def compute_field_traversal_reliability(
             f"field_masks has {field_masks.shape[0]} units, statistics has {statistics.num_units}."
         )
     num_bins = statistics.num_bins_x * statistics.num_bins_y
-    episode_ids = statistics.episode_bin_codes // num_bins
-    spatial_bins = statistics.episode_bin_codes % num_bins
-    thresholds = _compute_global_unit_thresholds(
-        statistics.flat_values,
-        threshold_mode=threshold_mode,
-        threshold_fraction=threshold_fraction,
-        threshold_quantile=threshold_quantile,
-        use_absolute_activations=use_absolute_activations,
+    episode_ids = np.ascontiguousarray(statistics.episode_bin_codes // num_bins, dtype=np.int32)
+    spatial_bins = np.ascontiguousarray(statistics.episode_bin_codes % num_bins, dtype=np.int32)
+    thresholds = (
+        np.ascontiguousarray(precomputed_thresholds, dtype=np.float32)
+        if precomputed_thresholds is not None
+        else _compute_global_unit_thresholds(
+            statistics.flat_values,
+            threshold_mode=threshold_mode,
+            threshold_fraction=threshold_fraction,
+            threshold_quantile=threshold_quantile,
+            use_absolute_activations=use_absolute_activations,
+        )
     )
-    segment_start = statistics.segment_start
-    flat_field_masks = field_masks.reshape(statistics.num_units, -1).astype(bool, copy=False)
+    segment_start = np.ascontiguousarray(statistics.segment_start, dtype=np.bool_)
+    flat_field_masks = np.ascontiguousarray(
+        field_masks.reshape(statistics.num_units, -1), dtype=np.bool_
+    )
     traversal_reliability = np.full(statistics.num_units, np.nan, dtype=np.float32)
     traversal_counts = np.zeros(statistics.num_units, dtype=np.int32)
     directional_reliability = np.full(statistics.num_units, np.nan, dtype=np.float32)
     directional_counts = np.zeros(statistics.num_units, dtype=np.int32)
-    headings = None
-    if flat_headings is not None:
+
+    has_headings = flat_headings is not None
+    if has_headings:
         headings = np.asarray(flat_headings, dtype=np.float64).reshape(-1)
         if headings.shape[0] != statistics.flat_values.shape[0]:
             raise ValueError(
                 f"flat_headings has {headings.shape[0]} steps, statistics has "
                 f"{statistics.flat_values.shape[0]}."
             )
-    for unit_index in range(statistics.num_units):
-        field_flat = flat_field_masks[unit_index]
-        if not field_flat.any():
-            continue
-        in_field = field_flat[spatial_bins]
-        if not in_field.any():
-            continue
-        left_field = np.empty_like(in_field)
-        left_field[0] = True
-        left_field[1:] = ~in_field[:-1]
-        traversal_starts = in_field & (left_field | segment_start)
-        num_traversals = int(traversal_starts.sum())
-        traversal_counts[unit_index] = num_traversals
-        if num_traversals < minimum_traversals:
-            continue
-        unit_values = statistics.flat_values[:, unit_index]
-        strong = (
-            np.abs(unit_values) >= thresholds[unit_index]
-            if use_absolute_activations
-            else unit_values >= thresholds[unit_index]
+        sin_headings = np.ascontiguousarray(np.sin(headings), dtype=np.float64)
+        cos_headings = np.ascontiguousarray(np.cos(headings), dtype=np.float64)
+    else:
+        sin_headings = np.empty(0, dtype=np.float64)
+        cos_headings = np.empty(0, dtype=np.float64)
+
+    flat_values = statistics.flat_values
+
+    def process_unit_block(unit_range: range) -> None:
+        _compute_field_traversal_block(
+            flat_values,
+            episode_ids,
+            spatial_bins,
+            segment_start,
+            flat_field_masks,
+            thresholds,
+            bool(use_absolute_activations),
+            int(minimum_traversals),
+            has_headings,
+            sin_headings,
+            cos_headings,
+            int(num_heading_sectors),
+            unit_range.start,
+            unit_range.stop,
+            traversal_reliability,
+            traversal_counts,
+            directional_reliability,
+            directional_counts,
         )
-        active_steps = in_field & strong
-        traversal_id = np.cumsum(traversal_starts) - 1
-        if active_steps.any():
-            hit_traversals = np.unique(traversal_id[active_steps])
-        else:
-            hit_traversals = np.empty(0, dtype=np.int64)
-        traversal_reliability[unit_index] = float(len(hit_traversals) / num_traversals)
-        if headings is None:
-            continue
-        in_field_ids = traversal_id[in_field]
-        sin_sums = np.zeros(num_traversals, dtype=np.float64)
-        cos_sums = np.zeros(num_traversals, dtype=np.float64)
-        np.add.at(sin_sums, in_field_ids, np.sin(headings[in_field]))
-        np.add.at(cos_sums, in_field_ids, np.cos(headings[in_field]))
-        traversal_angles = np.arctan2(sin_sums, cos_sums)
-        sector_width = 2.0 * np.pi / num_heading_sectors
-        traversal_sectors = (
-            np.floor((traversal_angles + np.pi) / sector_width).astype(np.int64)
-            % num_heading_sectors
-        )
-        traversal_is_hit = np.zeros(num_traversals, dtype=bool)
-        traversal_is_hit[hit_traversals] = True
-        traversal_episodes = episode_ids[traversal_starts]
-        held_out = (traversal_episodes % 2) == 1
-        selection_sectors = traversal_sectors[~held_out]
-        held_out_sectors = traversal_sectors[held_out]
-        selection_totals = np.bincount(selection_sectors, minlength=num_heading_sectors)
-        selection_hits = np.bincount(
-            selection_sectors[traversal_is_hit[~held_out]], minlength=num_heading_sectors
-        )
-        held_out_totals = np.bincount(held_out_sectors, minlength=num_heading_sectors)
-        held_out_hits = np.bincount(
-            held_out_sectors[traversal_is_hit[held_out]], minlength=num_heading_sectors
-        )
-        qualifying_sectors = (selection_totals >= minimum_traversals) & (
-            held_out_totals >= minimum_traversals
-        )
-        if not qualifying_sectors.any():
-            continue
-        selection_rates = np.where(
-            qualifying_sectors, selection_hits / np.maximum(selection_totals, 1), -1.0
-        )
-        best_sector = int(np.argmax(selection_rates))
-        directional_reliability[unit_index] = float(
-            held_out_hits[best_sector] / held_out_totals[best_sector]
-        )
-        directional_counts[unit_index] = int(held_out_totals[best_sector])
+
+    run_over_index_blocks(statistics.num_units, process_unit_block)
     return traversal_reliability, traversal_counts, directional_reliability, directional_counts
 
 

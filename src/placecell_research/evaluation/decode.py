@@ -106,7 +106,7 @@ def chunked_ridge_fit_predict(
     train_indices: np.ndarray,
     validation_indices: np.ndarray,
     alpha: float,
-    chunk_size: int = 262_144,
+    chunk_size: int = 65_536,
 ) -> np.ndarray:
     """Ridge fit + validation prediction via chunked normal equations."""
     decoder = chunked_ridge_fit(
@@ -172,7 +172,7 @@ def chunked_ridge_fit(
     targets: np.ndarray,
     train_indices: np.ndarray,
     alpha: float,
-    chunk_size: int = 262_144,
+    chunk_size: int = 65_536,
 ) -> RidgeDecoderState:
     """Fit centered ridge parameters in bounded row memory."""
     feature_dim = int(features.shape[1])
@@ -199,7 +199,7 @@ def chunked_ridge_predict(
     decoder: RidgeDecoderState,
     features: np.ndarray,
     indices: np.ndarray,
-    chunk_size: int = 262_144,
+    chunk_size: int = 65_536,
 ) -> np.ndarray:
     """Apply one fitted decoder to arbitrary aligned feature rows."""
     chunk = max(int(chunk_size), 1)
@@ -220,7 +220,7 @@ def fit_position_ridge_decoder(
     train_fraction: float = 0.8,
     alpha: float = 1.0e-3,
     episode_ids: np.ndarray | None = None,
-    chunk_size: int = 262_144,
+    chunk_size: int = 65_536,
 ) -> FittedPositionDecoder:
     """Fit one deterministic position decoder for reuse across paired conditions."""
     if codes.ndim != 2:
@@ -254,7 +254,7 @@ def linear_decode_position(
     alpha: float = 1.0e-3,
     include_shuffle: bool = True,
     episode_ids: np.ndarray | None = None,
-    chunk_size: int = 262_144,
+    chunk_size: int = 65_536,
 ) -> DecodeResult:
     """Fit a deterministic ridge decoder from representations to XY position."""
     if codes.ndim != 2:
@@ -339,7 +339,7 @@ def fit_ridge_position_decoder(
     positions: np.ndarray,
     *,
     alpha: float = 1.0e-3,
-    chunk_size: int = 262_144,
+    chunk_size: int = 65_536,
 ) -> RidgeDecoderState:
     """Fit the centered ridge decoder on ALL provided samples, no internal split."""
     if codes.ndim != 2:
@@ -374,7 +374,7 @@ def score_ridge_position_decoder(
     codes: np.ndarray,
     positions: np.ndarray,
     *,
-    chunk_size: int = 262_144,
+    chunk_size: int = 65_536,
 ) -> tuple[float, float]:
     """Return (rmse, r2) of a previously fitted decoder applied without refitting."""
     if codes.ndim != 2:

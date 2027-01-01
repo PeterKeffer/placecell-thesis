@@ -172,8 +172,12 @@ def _place_model_compatibility_references(
 
 def _place_model_resume_fingerprint_payload(config: ExperimentConfig) -> dict[str, object]:
     """Inputs that must agree before adopting another run's optimizer and random state."""
+    spatial_model = asdict(config.spatial_model)
+    # Keep the fingerprint of native runs made before acceleration was configurable.
+    if config.spatial_model.training.acceleration == "native":
+        spatial_model["training"].pop("acceleration")
     payload: dict[str, object] = {
-        "spatial_model": asdict(config.spatial_model),
+        "spatial_model": spatial_model,
         "seed": asdict(config.seed),
         "dataset_artifact_id": config.dataset.artifact_id,
         "split_artifact_id": config.splits.artifact_id,
@@ -529,18 +533,23 @@ def _source_decode_settings(config) -> SourceDecodeSettings:
     )
 
 
-def _decode_every_source(
-    primary_array: np.ndarray,
+def _decode_and_probe_sources(
+    primary_chunks: list[np.ndarray],
     extra_chunk_lists: dict[str, list[np.ndarray]],
+    dense_chunks: list[np.ndarray],
     position_array: np.ndarray,
     valid_array: np.ndarray,
     heading_array: np.ndarray | None,
     kinematics_array: np.ndarray | None,
     *,
     primary_source: str,
+    dense_source: str | None,
+    dense_in_extra: bool,
+    dense_equals_primary: bool,
+    model_instance,
     config,
-) -> dict[str, dict[str, float]]:
-    """Decode metrics for the primary source and every extra source that has a full pass."""
+) -> tuple[dict[str, dict[str, float]], dict[str, float]]:
+    """Decode every source and run post-decode probes while keeping at most one copy in RAM."""
     settings = _source_decode_settings(config)
 
     def decode(representation: np.ndarray) -> dict[str, float]:
@@ -553,15 +562,86 @@ def _decode_every_source(
             settings=settings,
         )
 
-    element_counts = [int(primary_array.size)] + [
+    def run_probes(
+        representation_array: np.ndarray,
+        dense_array: np.ndarray | None,
+    ) -> dict[str, float]:
+        probe_metrics: dict[str, float] = {}
+        probe_metrics.update(
+            _compute_online_probe_metrics(
+                representation_array,
+                position_array,
+                valid_array,
+                heading_array,
+                dense_array,
+                dense_source,
+                train_fraction=float(config.evaluation.decode_train_fraction),
+                ridge_alpha=float(config.evaluation.decode_ridge_alpha),
+            )
+        )
+        num_bins_x = int(config.analysis.num_bins_x)
+        num_bins_y = int(config.analysis.num_bins_y)
+        probe_metrics.update(
+            _compute_region_winner_metrics(
+                representation_array,
+                position_array,
+                valid_array,
+                num_bins_x=num_bins_x,
+                num_bins_y=num_bins_y,
+            )
+        )
+        encoder_sparsifier = _encoder_kwinners_sparsifier(model_instance)
+        if dense_array is not None and encoder_sparsifier is not None:
+            probe_metrics.update(
+                _compute_noise_floor_region_agreement(
+                    dense_array,
+                    position_array,
+                    valid_array,
+                    balance_bias=encoder_sparsifier.balance_bias.detach().cpu().numpy(),
+                    k_fraction=float(encoder_sparsifier.k_fraction),
+                    noise_scale=float(encoder_sparsifier.selection_noise_final_scale),
+                    num_bins_x=num_bins_x,
+                    num_bins_y=num_bins_y,
+                )
+            )
+        if config.evaluation.eval_directionality:
+            probe_metrics.update(
+                _compute_directionality_eval_metrics(
+                    representation_array,
+                    position_array,
+                    valid_array,
+                    heading_array,
+                    num_bins_x=int(config.analysis.num_bins_x),
+                    num_bins_y=int(config.analysis.num_bins_y),
+                    field_threshold_fraction=float(config.analysis.place_field_threshold_fraction),
+                )
+            )
+        return probe_metrics
+
+    primary_elements = sum(int(chunk.size) for chunk in primary_chunks)
+    element_counts = [primary_elements] + [
         sum(int(chunk.size) for chunk in chunks) for chunks in extra_chunk_lists.values()
     ]
     if not should_use_worker_pool(element_counts):
+        primary_array = np.concatenate(primary_chunks, axis=0)
+        primary_chunks.clear()
         decoded = {primary_source: decode(primary_array)}
+        dense_array: np.ndarray | None = None
         for source, chunks in extra_chunk_lists.items():
-            decoded[source] = decode(np.concatenate(chunks, axis=0))
+            source_array = np.concatenate(chunks, axis=0)
             chunks.clear()
-        return decoded
+            decoded[source] = decode(source_array)
+            if dense_in_extra and source == dense_source:
+                dense_array = source_array
+            else:
+                del source_array
+        if dense_array is None and dense_equals_primary:
+            dense_array = primary_array
+        elif dense_array is None and dense_chunks:
+            dense_array = np.concatenate(dense_chunks, axis=0)
+            dense_chunks.clear()
+        probe_metrics = run_probes(primary_array, dense_array)
+        return decoded, probe_metrics
 
     with SharedArrays() as shared:
         shared_inputs = (
@@ -570,15 +650,25 @@ def _decode_every_source(
             shared.publish(heading_array),
             shared.publish(kinematics_array),
         )
-        jobs = [
-            SourceDecodeJob(primary_source, shared.publish(primary_array), *shared_inputs, settings)
-        ]
+        primary_spec, primary_view = shared.publish_chunks_with_view(primary_chunks)
+        primary_chunks.clear()
+        jobs = [SourceDecodeJob(primary_source, primary_spec, *shared_inputs, settings)]
+        dense_view: np.ndarray | None = None
         for source, chunks in extra_chunk_lists.items():
-            jobs.append(
-                SourceDecodeJob(source, shared.publish_chunks(chunks), *shared_inputs, settings)
-            )
+            if dense_in_extra and source == dense_source:
+                spec, dense_view = shared.publish_chunks_with_view(chunks)
+            else:
+                spec = shared.publish_chunks(chunks)
             chunks.clear()
-        return decode_sources(jobs)
+            jobs.append(SourceDecodeJob(source, spec, *shared_inputs, settings))
+        decoded = decode_sources(jobs)
+        if dense_view is None and dense_equals_primary:
+            dense_view = primary_view
+        elif dense_view is None and dense_chunks:
+            dense_view = np.concatenate(dense_chunks, axis=0)
+            dense_chunks.clear()
+        probe_metrics = run_probes(primary_view, dense_view)
+        return decoded, probe_metrics
 
 
 def _to_host(representation: torch.Tensor) -> np.ndarray:
@@ -642,7 +732,8 @@ def evaluate_place_model_online(
         if online_source.endswith(".place_codes")
         else None
     )
-    collect_dense = dense_source is not None
+    dense_in_extra = dense_source is not None and dense_source in extra_chunks
+    collect_dense = dense_source is not None and not dense_in_extra
     max_eval_episodes = int(config.spatial_model.training.max_validation_episodes)
     processed_episodes = 0
     with torch.inference_mode():
@@ -708,6 +799,7 @@ def evaluate_place_model_online(
                 heading_chunks.append(batch["heading"].detach().cpu().numpy())
             if "kinematics" in batch:
                 kinematics_chunks.append(batch["kinematics"].detach().cpu().numpy())
+            del bundle, batch_on_device
             batches += 1
 
     metric_sums = sum_metric_batches(metric_batches)
@@ -718,25 +810,37 @@ def evaluate_place_model_online(
     }
     averaged.setdefault("validation.total_loss", averaged.get("validation.total", 0.0))
     if representation_chunks:
-        representation_array = np.concatenate(representation_chunks, axis=0)
-        representation_chunks.clear()
         position_array = np.concatenate(position_chunks, axis=0)
+        position_chunks.clear()
         valid_array = np.concatenate(valid_chunks, axis=0)
+        valid_chunks.clear()
         heading_array = np.concatenate(heading_chunks, axis=0) if heading_chunks else None
+        heading_chunks.clear()
         kinematics_array = np.concatenate(kinematics_chunks, axis=0) if kinematics_chunks else None
+        kinematics_chunks.clear()
         decodable_sources = [
             source
             for source, source_chunks in extra_chunks.items()
             if len(source_chunks) == batches and source not in duplicate_sources
         ]
-        decoded_metrics = _decode_every_source(
-            representation_array,
+        resolved_dense_in_extra = (
+            dense_in_extra and dense_source is not None and dense_source in decodable_sources
+        )
+        decoded_metrics, probe_metrics = _decode_and_probe_sources(
+            representation_chunks,
             {source: extra_chunks[source] for source in decodable_sources},
+            dense_chunks if len(dense_chunks) == batches else [],
             position_array,
             valid_array,
             heading_array,
             kinematics_array,
             primary_source=online_source,
+            dense_source=dense_source,
+            dense_in_extra=resolved_dense_in_extra,
+            dense_equals_primary=(
+                dense_source is not None and duplicate_sources.get(dense_source) == online_source
+            ),
+            model_instance=model_instance,
             config=config,
         )
         label_sources = len(extra_sources) > 0
@@ -752,60 +856,7 @@ def evaluate_place_model_online(
                 continue
             for metric_name, value in source_metrics.items():
                 averaged[f"validation.{source}.{metric_name}"] = value
-        dense_array = (
-            np.concatenate(dense_chunks, axis=0)
-            if dense_chunks and len(dense_chunks) == batches
-            else None
-        )
-        averaged.update(
-            _compute_online_probe_metrics(
-                representation_array,
-                position_array,
-                valid_array,
-                heading_array,
-                dense_array,
-                dense_source,
-                train_fraction=float(config.evaluation.decode_train_fraction),
-                ridge_alpha=float(config.evaluation.decode_ridge_alpha),
-            )
-        )
-        num_bins_x = int(config.analysis.num_bins_x)
-        num_bins_y = int(config.analysis.num_bins_y)
-        averaged.update(
-            _compute_region_winner_metrics(
-                representation_array,
-                position_array,
-                valid_array,
-                num_bins_x=num_bins_x,
-                num_bins_y=num_bins_y,
-            )
-        )
-        encoder_sparsifier = _encoder_kwinners_sparsifier(model_instance)
-        if dense_array is not None and encoder_sparsifier is not None:
-            averaged.update(
-                _compute_noise_floor_region_agreement(
-                    dense_array,
-                    position_array,
-                    valid_array,
-                    balance_bias=encoder_sparsifier.balance_bias.detach().cpu().numpy(),
-                    k_fraction=float(encoder_sparsifier.k_fraction),
-                    noise_scale=float(encoder_sparsifier.selection_noise_final_scale),
-                    num_bins_x=num_bins_x,
-                    num_bins_y=num_bins_y,
-                )
-            )
-        if config.evaluation.eval_directionality:
-            averaged.update(
-                _compute_directionality_eval_metrics(
-                    representation_array,
-                    position_array,
-                    valid_array,
-                    heading_array,
-                    num_bins_x=int(config.analysis.num_bins_x),
-                    num_bins_y=int(config.analysis.num_bins_y),
-                    field_threshold_fraction=float(config.analysis.place_field_threshold_fraction),
-                )
-            )
+        averaged.update(probe_metrics)
     primary_metric = config.spatial_model.training.selection.primary_metric
     if primary_metric != "validation.xy_decode_rmse":
         averaged.setdefault(

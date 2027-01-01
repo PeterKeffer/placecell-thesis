@@ -123,6 +123,25 @@ def test_failed_checkpoint_write_preserves_previous_file(
     assert not (tmp_path / ".weights_last.pt.tmp").exists()
 
 
+def test_link_checkpoint_copies_when_hard_links_are_unsupported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "weights_best_primary.pt"
+    destination = tmp_path / "weights_best_validation_loss.pt"
+    source.write_bytes(b"new")
+    destination.write_bytes(b"old")
+
+    def _unsupported(*_args) -> None:
+        raise OSError("hard links are unsupported")
+
+    monkeypatch.setattr(checkpointing.os, "link", _unsupported)
+    checkpointing.link_checkpoint(source, destination)
+
+    assert destination.read_bytes() == b"new"
+    assert not destination.samefile(source)
+    assert not (tmp_path / ".weights_best_validation_loss.pt.tmp").exists()
+
+
 def test_full_artifact_resume_prefers_last_checkpoint(tmp_path: Path) -> None:
     best_path = tmp_path / "weights_best_primary.pt"
     last_path = tmp_path / "weights_last.pt"

@@ -51,22 +51,30 @@ class MatchedPositionDecoder:
             raise ValueError("The matched decoder was already selected; do not retune it.")
         if not select and self.selected is None:
             raise ValueError("Score validation before confirmation to select ridge regularization.")
-        choices = range(len(self.alphas)) if select else [self.selected]
-        errors = []
-        for index in choices:
-            squared_error = np.zeros(2)
-            for start in range(0, len(codes), 65536):
-                predictions = (codes[start : start + 65536] - self.mean) @ self.weights[
-                    index
-                ] + self.target_mean
-                squared_error += ((positions[start : start + 65536] - predictions) ** 2).sum(0)
-            errors.append(squared_error)
         if select:
-            scores = [rmse_from_coordinate_mse(error / len(codes)) for error in errors]
+            num_alphas = len(self.alphas)
+            weights_flat = np.ascontiguousarray(
+                self.weights.transpose(1, 0, 2).reshape(self.weights.shape[1], num_alphas * 2)
+            )
+            squared_errors = np.zeros((num_alphas, 2), dtype=np.float64)
+            for start in range(0, len(codes), 65536):
+                centered = codes[start : start + 65536] - self.mean
+                predictions = (centered @ weights_flat).reshape(
+                    -1, num_alphas, 2
+                ) + self.target_mean
+                diff = positions[start : start + 65536, None, :] - predictions
+                squared_errors += (diff * diff).sum(axis=0)
+            scores = [rmse_from_coordinate_mse(err / len(codes)) for err in squared_errors]
             self.selected = int(np.argmin(scores))
-            error = errors[self.selected]
+            error = squared_errors[self.selected]
         else:
-            error = errors[0]
+            error = np.zeros(2, dtype=np.float64)
+            weights = self.weights[self.selected]
+            for start in range(0, len(codes), 65536):
+                predictions = (
+                    codes[start : start + 65536] - self.mean
+                ) @ weights + self.target_mean
+                error += ((positions[start : start + 65536] - predictions) ** 2).sum(0)
         total = ((positions - positions.mean(0)) ** 2).sum(0)
         r2 = np.where(total > 0, 1 - error / np.where(total > 0, total, 1), np.nan)
         return {

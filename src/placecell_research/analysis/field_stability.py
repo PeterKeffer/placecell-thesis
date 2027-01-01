@@ -11,9 +11,11 @@ import numpy as np
 
 from ..numerics.bin_maps import bin_center_grids, smooth_flat_bin_maps
 from ..numerics.occupancy import (
-    iter_episode_activity_sum_chunks,
+    episode_activity_sums,
     reachable_bin_visited_fractions,
+    unit_chunk_ranges,
 )
+from ..numerics.work_blocks import run_over_index_blocks
 from .base import AnalysisInput, AnalysisResult
 from .helpers import get_or_compute_rate_maps
 from .occupancy import get_or_compute_episode_bin_statistics
@@ -148,34 +150,38 @@ def _compute_field_stability_episode_metrics(
         )
     safe_valid_occupancy = safe_episode_occupancy[valid_episode_indices]
 
-    for start_index, stop_index, chunk_activity_sums in iter_episode_activity_sum_chunks(
-        episode_statistics,
-        unit_chunk_size=16,
-    ):
-        chunk_rate_maps = (
-            smooth_flat_bin_maps(
-                chunk_activity_sums[:, valid_episode_indices],
-                num_bins_y=num_bins_y,
-                num_bins_x=num_bins_x,
-                smoothing_sigma=smoothing_sigma,
+    unit_chunks = unit_chunk_ranges(episode_statistics.num_units, 16)
+
+    def process_unit_chunks(chunk_indices: range) -> None:
+        for chunk_index in chunk_indices:
+            start_index, stop_index = unit_chunks[chunk_index]
+            chunk_activity_sums = episode_activity_sums(episode_statistics, start_index, stop_index)
+            chunk_rate_maps = (
+                smooth_flat_bin_maps(
+                    chunk_activity_sums[:, valid_episode_indices],
+                    num_bins_y=num_bins_y,
+                    num_bins_x=num_bins_x,
+                    smoothing_sigma=smoothing_sigma,
+                )
+                / safe_valid_occupancy[None, :, :, :]
+            ).astype(np.float32, copy=False)
+            chunk_metrics = field_map_metrics(
+                chunk_rate_maps,
+                field_threshold_fraction,
+                x_center_grid=x_center_grid,
+                y_center_grid=y_center_grid,
             )
-            / safe_valid_occupancy[None, :, :, :]
-        ).astype(np.float32, copy=False)
-        chunk_metrics = field_map_metrics(
-            chunk_rate_maps,
-            field_threshold_fraction,
-            x_center_grid=x_center_grid,
-            y_center_grid=y_center_grid,
-        )
-        episode_centroids_x[valid_episode_indices, start_index:stop_index] = (
-            chunk_metrics.centroids_x.T
-        )
-        episode_centroids_y[valid_episode_indices, start_index:stop_index] = (
-            chunk_metrics.centroids_y.T
-        )
-        episode_field_areas[valid_episode_indices, start_index:stop_index] = (
-            chunk_metrics.field_areas.T
-        )
+            episode_centroids_x[valid_episode_indices, start_index:stop_index] = (
+                chunk_metrics.centroids_x.T
+            )
+            episode_centroids_y[valid_episode_indices, start_index:stop_index] = (
+                chunk_metrics.centroids_y.T
+            )
+            episode_field_areas[valid_episode_indices, start_index:stop_index] = (
+                chunk_metrics.field_areas.T
+            )
+
+    run_over_index_blocks(len(unit_chunks), process_unit_chunks)
 
     return _FieldStabilityEpisodeMetrics(
         episode_centroids_x=episode_centroids_x,

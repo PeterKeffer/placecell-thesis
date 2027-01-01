@@ -102,7 +102,7 @@ class InputBatchCache:
         recorded_batches = self._batches_by_key.get(cache_key)
         if recorded_batches is not None:
             for batch in recorded_batches:
-                yield {name: tensor.to(device=device, copy=True) for name, tensor in batch.items()}
+                yield {name: tensor.to(device=device, copy=False) for name, tensor in batch.items()}
             return
 
         recording: list[dict[str, torch.Tensor]] | None = []

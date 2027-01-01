@@ -178,6 +178,8 @@ def compute_total_loss(
     bundle: RepresentationBundle,
     batch: dict[str, Tensor],
     model_config: SpatialModelConfig,
+    *,
+    check_finite: bool = True,
 ) -> tuple[Tensor, dict[str, MetricValue]]:
     device = bundle.infer_device()
     total_loss = torch.zeros((), device=device)
@@ -235,6 +237,7 @@ def compute_total_loss(
         for auxiliary_name, value in module_outputs.auxiliary.items():
             if auxiliary_name.startswith(("kwinners.", "grouped_kwinners.")) and value.numel() == 1:
                 _queue_tensor_metric(f"{module_name}/{auxiliary_name}", value)
-    _assert_all_finite(loss_terms)
+    if check_finite:
+        _assert_all_finite(loss_terms)
     _queue_tensor_metric("loss/total", total_loss)
     return total_loss, metrics

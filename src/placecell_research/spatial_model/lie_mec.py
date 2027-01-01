@@ -137,6 +137,66 @@ class SparseGlobalRemapAnchor(nn.Module):
         return F.normalize(F.relu(self.head(hidden_state)) + 1e-6, dim=-1, eps=1e-6)
 
 
+@dataclass(frozen=True, slots=True)
+class S1Calibration:
+    """Zero-data emergent S^1 phasor decoder and periodic phase-to-state atlas."""
+
+    w_dir: Tensor
+    atlas: Tensor
+    self_cos: float
+
+
+@dataclass(frozen=True, slots=True)
+class T2Calibration:
+    """Zero-data emergent T^2 hex wavevectors, phasor decoder, and periodic atlas."""
+
+    k_mat: Tensor
+    w_t2: Tensor
+    atlas: Tensor
+    self_cos: float
+    angle_deg: float
+    lambdas: tuple[float, float]
+
+
+def lookup_s1_atlas(atlas: Tensor, phi: Tensor) -> Tensor:
+    """Periodic linear interpolation on an S^1 atlas ``(M, D)`` for phases ``phi``."""
+    m = atlas.shape[0]
+    u = (phi.remainder(2.0 * math.pi) / (2.0 * math.pi)) * float(m)
+    i0 = torch.floor(u).long() % m
+    i1 = (i0 + 1) % m
+    frac = (u - torch.floor(u)).unsqueeze(-1)
+    return F.normalize((1.0 - frac) * atlas[i0] + frac * atlas[i1] + 1e-6, dim=-1, eps=1e-6)
+
+
+def decode_t2_phase(states: Tensor, w_t2: Tensor) -> Tensor:
+    """Decode ``(..., D_grid)`` states into ``(..., 2)`` torus phases in ``[0, 2*pi)``."""
+    probs = states / states.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+    proj = probs @ w_t2.to(device=states.device, dtype=states.dtype)
+    p1 = torch.atan2(proj[..., 1], proj[..., 0]).remainder(2.0 * math.pi)
+    p2 = torch.atan2(proj[..., 3], proj[..., 2]).remainder(2.0 * math.pi)
+    return torch.stack([p1, p2], dim=-1)
+
+
+def lookup_t2_atlas(atlas: Tensor, phi: Tensor) -> Tensor:
+    """Periodic bilinear lookup on a T^2 atlas ``(M, M, D)`` for ``phi`` shape ``(..., 2)``."""
+    m = atlas.shape[0]
+    u = (phi[..., 0].remainder(2.0 * math.pi) / (2.0 * math.pi)) * float(m)
+    v = (phi[..., 1].remainder(2.0 * math.pi) / (2.0 * math.pi)) * float(m)
+    i0 = torch.floor(u).long() % m
+    j0 = torch.floor(v).long() % m
+    i1 = (i0 + 1) % m
+    j1 = (j0 + 1) % m
+    fu = (u - torch.floor(u)).unsqueeze(-1)
+    fv = (v - torch.floor(v)).unsqueeze(-1)
+    out = (
+        (1.0 - fu) * (1.0 - fv) * atlas[i0, j0]
+        + fu * (1.0 - fv) * atlas[i1, j0]
+        + (1.0 - fu) * fv * atlas[i0, j1]
+        + fu * fv * atlas[i1, j1]
+    )
+    return F.normalize(out + 1e-6, dim=-1, eps=1e-6)
+
+
 class FreeLieReLU1DOperator(nn.Module):
     """Topology-free 1D SO(2) Lie-ReLU continuous ring attractor on S^{D-1}_+."""
 
@@ -225,6 +285,35 @@ class FreeLieReLU1DOperator(nn.Module):
             "circle_err_med_deg": float(ang_err_deg.median().item()),
         }
         return w_dir, stats
+
+    @torch.no_grad()
+    def self_calibrate_atlas(self, n_bins: int = 128, w_dir: Tensor | None = None) -> S1Calibration:
+        """Build a zero-data periodic S^1 phase-to-state atlas from one synthetic 2*pi rollout."""
+        if n_bins < 8:
+            raise ValueError(f"n_bins must be at least 8, got {n_bins}.")
+        w_use = self.self_calibrate_phasor(n_bins=n_bins)[0] if w_dir is None else w_dir
+        origin = self.live_origin().unsqueeze(0)
+        dphi = 2.0 * math.pi / float(n_bins)
+        step = torch.tensor([dphi], device=origin.device, dtype=origin.dtype)
+        states = [origin[0]]
+        current = origin
+        for _ in range(n_bins - 1):
+            current = self.step(current, step)
+            states.append(current[0])
+        ring = torch.stack(states, dim=0)
+        angs, _ = decode_ring_heading(ring, w_use)
+        angs = angs.remainder(2.0 * math.pi)
+        grid = torch.linspace(
+            0.0, 2.0 * math.pi, n_bins + 1, device=origin.device, dtype=origin.dtype
+        )[:-1]
+        diff = torch.atan2(
+            torch.sin(grid[:, None] - angs[None, :]),
+            torch.cos(grid[:, None] - angs[None, :]),
+        )
+        weights = torch.softmax(-0.5 * (diff / (1.2 * dphi)).pow(2), dim=-1)
+        atlas = F.normalize(weights @ ring, dim=-1, eps=1e-6)
+        self_cos = float((lookup_s1_atlas(atlas, angs) * ring).sum(dim=-1).mean().item())
+        return S1Calibration(w_dir=w_use.detach().clone(), atlas=atlas, self_cos=self_cos)
 
 
 class FreeLieReLU2DOperator(nn.Module):
@@ -316,6 +405,138 @@ class FreeLieReLU2DOperator(nn.Module):
                 current = self.step(current, zero_row, neg_row)
             lattice[row] = current
         return lattice
+
+    def self_calibrate_torus(
+        self, n_bins: int = 32, *, lattice_size: int = 33, cell_step: float = 0.5
+    ) -> T2Calibration:
+        """Discover emergent hex wavevectors, T^2 phasors, and periodic atlas from zero data."""
+        if n_bins < 8:
+            raise ValueError(f"n_bins must be at least 8, got {n_bins}.")
+        with torch.no_grad():
+            lat = self.rollout_lattice(
+                size=lattice_size, cell_step=cell_step, substeps_per_cell=2
+            ).detach()
+            lat_c = lat - lat.mean(dim=(0, 1), keepdim=True)
+            psd = torch.fft.fft2(lat_c, dim=(0, 1)).abs().pow(2).mean(dim=-1)
+            psd[0, 0] = 0.0
+            freqs = torch.fft.fftfreq(lattice_size, d=cell_step, device=lat.device, dtype=lat.dtype)
+            peaks: list[tuple[float, float, float]] = []
+            for iy in range(lattice_size):
+                fy = float(freqs[iy].item())
+                for ix in range(lattice_size):
+                    fx = float(freqs[ix].item())
+                    if fy > 0.0 or (fy == 0.0 and fx > 0.0):
+                        peaks.append((float(psd[iy, ix].item()), fx, fy))
+            peaks.sort(reverse=True)
+            chosen: list[tuple[float, float, float, float]] = []
+            for power, fx, fy in peaks:
+                ang = math.atan2(fy, fx)
+                if all(
+                    min(abs(ang - prev_a), math.pi - abs(ang - prev_a)) > math.radians(30.0)
+                    for _, _, _, prev_a in chosen
+                ):
+                    chosen.append((power, fx, fy, ang))
+                if len(chosen) == 2:
+                    break
+            if len(chosen) < 2:
+                raise RuntimeError("Could not identify two distinct 2D lattice wavevectors.")
+
+            coords = (
+                torch.arange(lattice_size, device=lat.device, dtype=lat.dtype) - (lattice_size // 2)
+            ) * cell_step
+            ys, xs = torch.meshgrid(coords, coords, indexing="ij")
+
+        k_param = torch.tensor(
+            [[chosen[0][1], chosen[0][2]], [chosen[1][1], chosen[1][2]]],
+            device=lat.device,
+            dtype=lat.dtype,
+            requires_grad=True,
+        )
+        with torch.enable_grad():
+            opt = torch.optim.Adam([k_param], lr=0.002)
+            for _ in range(150):
+                opt.zero_grad()
+                ph = 2.0 * math.pi * (xs[..., None] * k_param[:, 0] + ys[..., None] * k_param[:, 1])
+                c_proj = (lat.unsqueeze(-1) * torch.cos(ph).unsqueeze(-2)).mean(dim=(0, 1))
+                s_proj = (lat.unsqueeze(-1) * torch.sin(ph).unsqueeze(-2)).mean(dim=(0, 1))
+                (-(c_proj.pow(2) + s_proj.pow(2)).sum()).backward()
+                opt.step()
+
+        with torch.no_grad():
+            k_mat = k_param.detach()
+            ph_opt = 2.0 * math.pi * (xs[..., None] * k_mat[:, 0] + ys[..., None] * k_mat[:, 1])
+            mass = lat.sum(dim=(0, 1)).clamp_min(1e-6)
+            w_t2 = torch.zeros((self.d_grid, 4), device=lat.device, dtype=lat.dtype)
+            for axis in range(2):
+                cu = (lat * torch.cos(ph_opt[..., axis : axis + 1])).sum(dim=(0, 1)) / mass
+                su = (lat * torch.sin(ph_opt[..., axis : axis + 1])).sum(dim=(0, 1)) / mass
+                pu = torch.atan2(su, cu)
+                w_t2[:, 2 * axis] = torch.cos(pu)
+                w_t2[:, 2 * axis + 1] = torch.sin(pu)
+
+            k_inv = torch.linalg.inv(k_mat)
+            e1, e2 = k_inv[:, 0], k_inv[:, 1]
+            origin = self.live_origin()
+            sub_n = 4
+            atlas_raw = torch.zeros(
+                (n_bins, n_bins, self.d_grid), device=origin.device, dtype=origin.dtype
+            )
+            cur_col = origin.unsqueeze(0)
+            dx1 = (e1[0] / float(n_bins * sub_n)).view(1)
+            dy1 = (e1[1] / float(n_bins * sub_n)).view(1)
+            for i in range(n_bins):
+                atlas_raw[i, 0] = cur_col[0]
+                for _ in range(sub_n):
+                    cur_col = self.step(cur_col, dx1, dy1)
+            cur_row = atlas_raw[:, 0].clone()
+            dx2 = torch.full(
+                (n_bins,), float(e2[0].item()) / float(n_bins * sub_n), device=origin.device
+            )
+            dy2 = torch.full(
+                (n_bins,), float(e2[1].item()) / float(n_bins * sub_n), device=origin.device
+            )
+            for j in range(n_bins):
+                atlas_raw[:, j] = cur_row
+                for _ in range(sub_n):
+                    cur_row = self.step(cur_row, dx2, dy2)
+
+            ph_atlas = decode_t2_phase(atlas_raw, w_t2)
+            g = torch.linspace(
+                0.0, 2.0 * math.pi, n_bins + 1, device=origin.device, dtype=origin.dtype
+            )[:-1]
+            g1, g2 = torch.meshgrid(g, g, indexing="ij")
+            d1 = torch.atan2(
+                torch.sin(g1.reshape(-1, 1) - ph_atlas[..., 0].reshape(1, -1)),
+                torch.cos(g1.reshape(-1, 1) - ph_atlas[..., 0].reshape(1, -1)),
+            )
+            d2 = torch.atan2(
+                torch.sin(g2.reshape(-1, 1) - ph_atlas[..., 1].reshape(1, -1)),
+                torch.cos(g2.reshape(-1, 1) - ph_atlas[..., 1].reshape(1, -1)),
+            )
+            bw = 2.0 * math.pi / float(n_bins) * 0.9
+            w_int = torch.softmax(-0.5 * (d1.pow(2) + d2.pow(2)) / (bw * bw), dim=-1)
+            atlas = F.normalize(w_int @ atlas_raw.reshape(-1, self.d_grid), dim=-1, eps=1e-6).view(
+                n_bins, n_bins, self.d_grid
+            )
+
+            rec = lookup_t2_atlas(atlas, decode_t2_phase(lat, w_t2))
+            self_cos = float((rec * lat).sum(dim=-1).mean().item())
+            lam1 = 1.0 / math.hypot(float(k_mat[0, 0].item()), float(k_mat[0, 1].item()))
+            lam2 = 1.0 / math.hypot(float(k_mat[1, 0].item()), float(k_mat[1, 1].item()))
+            ang_diff = abs(
+                math.degrees(
+                    math.atan2(float(k_mat[1, 1].item()), float(k_mat[1, 0].item()))
+                    - math.atan2(float(k_mat[0, 1].item()), float(k_mat[0, 0].item()))
+                )
+            )
+            return T2Calibration(
+                k_mat=k_mat,
+                w_t2=w_t2,
+                atlas=atlas,
+                self_cos=self_cos,
+                angle_deg=ang_diff,
+                lambdas=(lam1, lam2),
+            )
 
 
 def decode_ring_heading(hd_codes: Tensor, w_dir: Tensor) -> tuple[Tensor, Tensor]:

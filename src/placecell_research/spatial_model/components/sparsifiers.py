@@ -129,6 +129,7 @@ class KWinnersSparsifier(nn.Module):
         k_anneal_start: int = 0,
         k_anneal_steps: int = 0,
         binarize: bool = False,
+        normalize_output: bool = False,
     ) -> None:
         super().__init__()
         if num_units <= 0:
@@ -171,6 +172,7 @@ class KWinnersSparsifier(nn.Module):
         self.k_fraction = k_fraction
         self.num_units = int(num_units)
         self.binarize = bool(binarize)
+        self.normalize_output = normalize_output
         self.boost_strength = float(boost_strength)
         self.boost_update_rate = float(boost_update_rate)
         self.boost_anneal_steps = int(boost_anneal_steps)
@@ -298,7 +300,9 @@ class KWinnersSparsifier(nn.Module):
         masked = torch.where(mask, values, torch.zeros_like(values))
         if self.binarize:
             binary = mask.to(values.dtype)
-            return binary + (masked - masked.detach())
+            masked = binary + (masked - masked.detach())
+        if self.normalize_output:
+            return torch.nn.functional.normalize(masked, dim=-1, eps=1e-6)
         return masked
 
     def _boost_bonus(

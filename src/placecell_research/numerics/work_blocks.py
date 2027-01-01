@@ -39,20 +39,20 @@ def _blas_thread_count() -> int:
     return max(1, max(limits, default=1))
 
 
-def worker_limit(env_var: str) -> int:
-    """How wide a pool may run."""
+def worker_limit(env_var: str, *, uses_blas: bool = True) -> int:
+    """How wide a pool may run; BLAS-free work need not leave cores for BLAS threads."""
     override = os.environ.get(env_var, "").strip()
     if override.isdigit():
         return max(1, int(override))
     allocated_cpus = _slurm_allocated_cpu_count()
     if allocated_cpus is None:
         return max(1, min(DEFAULT_MAX_WORKERS, _available_cpu_count()))
-    return max(1, allocated_cpus // _blas_thread_count())
+    return max(1, allocated_cpus // (_blas_thread_count() if uses_blas else 1))
 
 
-def analysis_worker_count(num_blocks: int) -> int:
+def analysis_worker_count(num_blocks: int, *, uses_blas: bool = True) -> int:
     """Threads to use for num_blocks independent blocks of work."""
-    return max(1, min(worker_limit(WORKER_COUNT_ENV_VAR), num_blocks))
+    return max(1, min(worker_limit(WORKER_COUNT_ENV_VAR, uses_blas=uses_blas), num_blocks))
 
 
 def process_pool_plan(num_jobs: int) -> tuple[int, int]:
@@ -71,11 +71,13 @@ def index_blocks(num_items: int, block_count: int) -> list[range]:
     ]
 
 
-def run_over_index_blocks(num_items: int, run_block: Callable[[range], None]) -> None:
+def run_over_index_blocks(
+    num_items: int, run_block: Callable[[range], None], *, uses_blas: bool = True
+) -> None:
     """Split range(num_items) into one contiguous block per worker and run the blocks."""
     if num_items <= 0:
         return
-    blocks = index_blocks(num_items, analysis_worker_count(num_items))
+    blocks = index_blocks(num_items, analysis_worker_count(num_items, uses_blas=uses_blas))
     if len(blocks) == 1:
         run_block(blocks[0])
         return

@@ -415,6 +415,7 @@ SPARSIFIER_BUILDERS: dict[str, SparsifierBuilder] = {
         k_anneal_start=config.kwinners_k_anneal_start,
         k_anneal_steps=config.kwinners_k_anneal_steps,
         binarize=config.kwinners_binarize,
+        normalize_output=config.kwinners_normalize_output,
     ),
     "grouped_kwinners": lambda config, num_units, steps_per_epoch: GroupedKWinnersSparsifier(
         config.k_fraction,

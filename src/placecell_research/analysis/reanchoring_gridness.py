@@ -13,12 +13,15 @@ from placecell_research.config.schema import analysis_config_default
 
 from ..numerics.rate_map_kernels import (
     autocorrelogram,
+    batched_autocorrelograms,
+    batched_gridness_from_autocorrelograms,
+    batched_gridness_scores,
     compute_spatial_bin_assignments,
     flatten_positions,
     gridness_from_autocorrelogram,
-    gridness_score,
     infer_bounds,
 )
+from ..numerics.work_blocks import run_over_index_blocks
 from .base import AnalysisInput, AnalysisResult
 from .figures import save_figure
 from .helpers import write_csv
@@ -29,19 +32,13 @@ _EPS = 1e-9
 
 def average_autocorrelograms(rate_maps: np.ndarray) -> np.ndarray:
     """Mean of the per-map (already max-normalized) autocorrelograms."""
-    rate_maps = np.asarray(rate_maps, dtype=np.float64)
-    accumulator: np.ndarray | None = None
-    count = 0
-    for rate_map in rate_maps:
-        rate_map = np.nan_to_num(rate_map, nan=0.0, posinf=0.0, neginf=0.0)
-        if not np.any(rate_map):
-            continue
-        autocorr = autocorrelogram(rate_map)
-        accumulator = autocorr if accumulator is None else accumulator + autocorr
-        count += 1
-    if accumulator is None or count == 0:
+    rate_maps = np.nan_to_num(
+        np.asarray(rate_maps, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0
+    )
+    nonempty = np.any(rate_maps != 0.0, axis=(1, 2))
+    if not np.any(nonempty):
         return np.zeros(rate_maps.shape[1:], dtype=np.float64)
-    return accumulator / float(count)
+    return batched_autocorrelograms(rate_maps[nonempty]).mean(axis=0)
 
 
 def _radial_profile(autocorr, inner_radius, outer_radius, reducer):
@@ -129,10 +126,20 @@ def benjamini_hochberg(pvalues: np.ndarray, alpha: float = 0.05) -> np.ndarray:
 @dataclass(slots=True)
 class _EpisodeBins:
     episode_index: int
-    activations: np.ndarray
+    raw_representation: np.ndarray
+    valid_mask: np.ndarray | None
+    num_valid_steps: int
     linear_bins: np.ndarray
     occupancy: np.ndarray
     occupancy_mask: np.ndarray
+
+    def unit_activation(self, unit_index: int) -> np.ndarray:
+        values = (
+            self.raw_representation[:, unit_index]
+            if self.valid_mask is None
+            else self.raw_representation[self.valid_mask, unit_index]
+        )
+        return np.clip(values, 0.0, None).astype(np.float32, copy=False)
 
 
 def _collect_episode_bins(
@@ -179,13 +186,13 @@ def _collect_episode_bins(
             if smoothing_sigma > 0.0
             else raw_occupancy
         )
-        activations = np.clip(
-            analysis_input.representation[episode_index][valid_mask], 0.0, None
-        ).astype(np.float32, copy=False)
+        all_valid = valid_steps == int(valid_mask.shape[0])
         kept.append(
             _EpisodeBins(
                 episode_index=episode_index,
-                activations=activations,
+                raw_representation=analysis_input.representation[episode_index],
+                valid_mask=None if all_valid else valid_mask,
+                num_valid_steps=valid_steps,
                 linear_bins=linear_bins.astype(np.int64, copy=False),
                 occupancy=occupancy,
                 occupancy_mask=raw_occupancy > 0.0,
@@ -211,12 +218,12 @@ def _unit_episode_maps(
     activation_override: list[np.ndarray] | None = None,
 ) -> np.ndarray:
     total_bins = num_bins_x * num_bins_y
-    maps = np.empty((len(episodes), num_bins_y, num_bins_x), dtype=np.float64)
+    maps = np.empty((len(episodes), num_bins_y, num_bins_x), dtype=np.float32)
     for slot, episode in enumerate(episodes):
         activation = (
             activation_override[slot]
             if activation_override is not None
-            else episode.activations[:, unit_index]
+            else episode.unit_activation(unit_index)
         )
         activity = (
             np.bincount(episode.linear_bins, weights=activation, minlength=total_bins)
@@ -225,9 +232,9 @@ def _unit_episode_maps(
         )
         if smoothing_sigma > 0.0:
             activity = gaussian_filter(activity, sigma=smoothing_sigma)
-        rate = np.full((num_bins_y, num_bins_x), np.nan, dtype=np.float64)
+        rate = np.full((num_bins_y, num_bins_x), np.nan, dtype=np.float32)
         valid = episode.occupancy > min_occupancy
-        rate[valid] = activity[valid] / episode.occupancy[valid]
+        rate[valid] = (activity[valid] / episode.occupancy[valid]).astype(np.float32, copy=False)
         maps[slot] = rate
     return maps
 
@@ -306,27 +313,38 @@ class ReanchoringGridnessModule:
         lattice = np.zeros(num_units, dtype=np.float32)
         averaged_autocorr_by_unit: list[np.ndarray | None] = [None] * num_units
 
-        for unit_index in range(num_units):
-            if not episodes:
-                break
-            unit_maps = _unit_episode_maps(
-                unit_index,
-                episodes,
-                num_bins_x=episode_bins_x,
-                num_bins_y=episode_bins_y,
-                smoothing_sigma=smoothing_sigma,
-                min_occupancy=min_occupancy,
-            )
-            mean_per_episode[unit_index] = float(
-                np.mean([gridness_score(np.nan_to_num(m, nan=0.0)) for m in unit_maps])
-            )
-            averaged_autocorr = average_autocorrelograms(unit_maps)
-            averaged_autocorr_by_unit[unit_index] = averaged_autocorr
-            averaged_autocorr_gridness[unit_index] = gridness_from_autocorrelogram(
-                averaged_autocorr
-            )
-            radial_periodicity[unit_index] = radial_periodicity_score(averaged_autocorr)
-            stripe[unit_index], lattice[unit_index] = angular_harmonics(averaged_autocorr)
+        if episodes:
+
+            def score_unit_block(unit_range: range) -> None:
+                for unit_index in unit_range:
+                    unit_maps = _unit_episode_maps(
+                        unit_index,
+                        episodes,
+                        num_bins_x=episode_bins_x,
+                        num_bins_y=episode_bins_y,
+                        smoothing_sigma=smoothing_sigma,
+                        min_occupancy=min_occupancy,
+                    )
+                    clean_maps = np.nan_to_num(unit_maps, nan=0.0, posinf=0.0, neginf=0.0)
+                    autocorrs = batched_autocorrelograms(clean_maps)
+                    mean_per_episode[unit_index] = float(
+                        np.mean(batched_gridness_from_autocorrelograms(autocorrs))
+                    )
+                    nonempty = np.any(clean_maps != 0.0, axis=(1, 2))
+                    if np.any(nonempty):
+                        averaged_autocorr = autocorrs[nonempty].mean(axis=0)
+                    else:
+                        averaged_autocorr = np.zeros(
+                            (episode_bins_y, episode_bins_x), dtype=np.float64
+                        )
+                    averaged_autocorr_by_unit[unit_index] = averaged_autocorr
+                    averaged_autocorr_gridness[unit_index] = gridness_from_autocorrelogram(
+                        averaged_autocorr
+                    )
+                    radial_periodicity[unit_index] = radial_periodicity_score(averaged_autocorr)
+                    stripe[unit_index], lattice[unit_index] = angular_harmonics(averaged_autocorr)
+
+            run_over_index_blocks(num_units, score_unit_block)
 
         reanchoring_index = (averaged_autocorr_gridness - pooled_world_gridness).astype(np.float32)
 
@@ -432,10 +450,7 @@ class ReanchoringGridnessModule:
             min_occupancy=min_occupancy,
             bounds=bounds,
         ).rate_maps
-        return np.asarray(
-            [gridness_score(np.nan_to_num(rate_map, nan=0.0)) for rate_map in pooled],
-            dtype=np.float32,
-        )
+        return batched_gridness_scores(np.nan_to_num(pooled, nan=0.0))
 
     def _shuffle_null(
         self,
@@ -459,32 +474,42 @@ class ReanchoringGridnessModule:
         candidate_count = min(shuffle_top_k, num_units)
         candidates = np.argsort(-averaged_autocorr_gridness)[:candidate_count]
         rng = np.random.default_rng(seed)
-        for unit_index in candidates:
-            observed = float(averaged_autocorr_gridness[unit_index])
-            exceed = 0
-            for _ in range(shuffle_count):
-                shuffled = [
-                    np.roll(
-                        episode.activations[:, unit_index],
-                        int(rng.integers(1, max(2, episode.activations.shape[0]))),
+        all_rolls: list[list[list[int]]] = [
+            [
+                [int(rng.integers(1, max(2, episode.num_valid_steps))) for episode in episodes]
+                for _ in range(shuffle_count)
+            ]
+            for _ in candidates
+        ]
+
+        def score_candidate_block(candidate_range: range) -> None:
+            for candidate_pos in candidate_range:
+                unit_index = int(candidates[candidate_pos])
+                observed = float(averaged_autocorr_gridness[unit_index])
+                unit_activations = [episode.unit_activation(unit_index) for episode in episodes]
+                exceed = 0
+                for rolls in all_rolls[candidate_pos]:
+                    shuffled = [
+                        np.roll(activation, shift)
+                        for activation, shift in zip(unit_activations, rolls, strict=False)
+                    ]
+                    shuffled_maps = _unit_episode_maps(
+                        unit_index,
+                        episodes,
+                        num_bins_x=episode_bins_x,
+                        num_bins_y=episode_bins_y,
+                        smoothing_sigma=smoothing_sigma,
+                        min_occupancy=min_occupancy,
+                        activation_override=shuffled,
                     )
-                    for episode in episodes
-                ]
-                shuffled_maps = _unit_episode_maps(
-                    unit_index,
-                    episodes,
-                    num_bins_x=episode_bins_x,
-                    num_bins_y=episode_bins_y,
-                    smoothing_sigma=smoothing_sigma,
-                    min_occupancy=min_occupancy,
-                    activation_override=shuffled,
-                )
-                shuffled_score = gridness_from_autocorrelogram(
-                    average_autocorrelograms(shuffled_maps)
-                )
-                if shuffled_score >= observed:
-                    exceed += 1
-            p_values[unit_index] = (1.0 + exceed) / (1.0 + shuffle_count)
+                    shuffled_score = gridness_from_autocorrelogram(
+                        average_autocorrelograms(shuffled_maps)
+                    )
+                    if shuffled_score >= observed:
+                        exceed += 1
+                p_values[unit_index] = (1.0 + exceed) / (1.0 + shuffle_count)
+
+        run_over_index_blocks(candidate_count, score_candidate_block)
         reject = benjamini_hochberg(p_values, alpha=fdr_alpha)
         significant[reject] = True
         return p_values, significant, int(candidate_count)

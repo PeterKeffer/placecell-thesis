@@ -27,6 +27,7 @@ from .world_overlay import (
     apply_plot_bounds,
     draw_landmarks_on_axis,
     draw_world_segments_on_axis,
+    heading_on_map,
     resolve_world_overlay,
 )
 
@@ -383,7 +384,12 @@ class CombinedEpisodeDynamicsModule:
         episode_length = int(inputs[0].valid_mask[episode_index].sum())
         positions = inputs[0].position_xy[episode_index, :episode_length]
         headings = (
-            None if inputs[0].heading is None else inputs[0].heading[episode_index, :episode_length]
+            None
+            if inputs[0].heading is None
+            else heading_on_map(
+                inputs[0].heading[episode_index, :episode_length],
+                inputs[0].metadata.get("env_id"),
+            )
         )
         rgb, latent = _shared_observation_arrays(inputs)
         requested_top_k = int(config.get("example_episode_top_k", 0))

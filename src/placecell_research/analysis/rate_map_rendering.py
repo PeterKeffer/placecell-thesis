@@ -9,7 +9,7 @@ from matplotlib.image import AxesImage
 from matplotlib.ticker import FormatStrFormatter, MaxNLocator
 from scipy.ndimage import binary_dilation, gaussian_filter
 
-from ..figure_style import despine
+from ..figure_style import ACTIVITY_COLORMAP, INK, despine
 from .world_overlay import (
     POSITION_X_LABEL,
     POSITION_Y_LABEL,
@@ -24,11 +24,9 @@ _SIGNED_NEGATIVE_FRACTION = 0.02
 
 
 def _sequential_colormap_name(colormap_mode: str) -> str:
-    if colormap_mode == "reds":
-        return "Reds"
     if colormap_mode in {"inferno", "turbo", "viridis", "magma", "cividis", "coolwarm", "plasma"}:
         return colormap_mode
-    return "Reds"
+    return ACTIVITY_COLORMAP
 
 
 def is_population_signed(
@@ -189,7 +187,7 @@ def apply_world_context(
     world_overlay: WorldOverlay | None,
     show_x_tick_labels: bool,
     show_y_tick_labels: bool,
-    facecolor: str = "#ECECEC",
+    facecolor: str = "white",
 ) -> None:
     x_bounds, y_bounds = bounds
     finalize_arena_axis(
@@ -218,7 +216,7 @@ def apply_world_context(
     draw_world_segments_on_axis(
         axis,
         world_overlay.segments,
-        line_color="#505050",
+        line_color=INK,
         line_width=1.0,
         alpha=0.9,
     )
@@ -236,7 +234,7 @@ def _apply_heatmap_grid_context(
     *,
     bounds: tuple[tuple[float, float], tuple[float, float]],
     world_overlay: WorldOverlay | None,
-    facecolor: str = "#ECECEC",
+    facecolor: str = "white",
 ) -> None:
     x_bounds, y_bounds = bounds
     finalize_arena_axis(
@@ -258,16 +256,9 @@ def _apply_heatmap_grid_context(
     draw_world_segments_on_axis(
         axis,
         world_overlay.segments,
-        line_color="#505050",
+        line_color=INK,
         line_width=0.9,
         alpha=0.9,
-    )
-    draw_landmarks_on_axis(
-        axis,
-        world_overlay,
-        marker_size=12.0,
-        edge_line_width=0.25,
-        alpha=0.84,
     )
 
 
@@ -281,8 +272,8 @@ def draw_unit_rate_map(
     draw_colorbar: bool = False,
 ) -> AxesImage:
     """Draw one per-unit rate map on axis and return the image."""
-    values = np.nan_to_num(rate_map, nan=0.0, posinf=0.0, neginf=0.0)
-    cmap_name, norm = _style_for_family(values, is_signed=signed, colormap_mode="reds")
+    values = np.ma.masked_invalid(rate_map)
+    cmap_name, norm = _style_for_family(rate_map, is_signed=signed, colormap_mode="activity")
     image = axis.imshow(
         values,
         origin="lower",
@@ -343,6 +334,7 @@ def _grid_metric_caption(
     spatial_information_bits: np.ndarray,
     mean_panel_metric_inside_fields: np.ndarray,
     metric_short_label: str,
+    unit_peak: float | None,
 ) -> str:
     """One-line metric caption shown below a grid cell (option B)."""
     panel_metric = _format_metric_value(
@@ -350,8 +342,9 @@ def _grid_metric_caption(
     )
     return (
         f"{_format_metric_value('SI', float(spatial_information_bits[unit_index]))}"
-        f"   ·   "
+        f"  ·  "
         f"{panel_metric}"
+        f"{'' if unit_peak is None else f'  ·  peak {unit_peak:.2g}'}"
     )
 
 
@@ -640,7 +633,6 @@ def build_rate_map_grid_figure(
     )
     _, _, metric_short_label = _panel_metric_label(panel_metric_name)
 
-    activity_image = None
     extent = bounds_to_extent(bounds)
     heatmap_axes: list[plt.Axes] = []
     for flat_index, unit_index in enumerate(ranked_indices):
@@ -655,7 +647,7 @@ def build_rate_map_grid_figure(
             unit_cmap_name, unit_norm = _style_for_family(
                 rate_map, is_signed=population_is_signed, colormap_mode=colormap_mode
             )
-        rate_image = axis.imshow(
+        axis.imshow(
             np.ma.masked_invalid(rate_map),
             origin="lower",
             cmap=unit_cmap_name,
@@ -663,9 +655,10 @@ def build_rate_map_grid_figure(
             interpolation="nearest",
             extent=extent,
         )
-        activity_image = rate_image
         _apply_heatmap_grid_context(axis, bounds=bounds, world_overlay=world_overlay)
-        axis.set_title(f"Unit {int(unit_index)}", fontsize=9, pad=3.0)
+        axis.set_title(
+            f"Unit {int(unit_index)}", fontsize=9, pad=3.0, loc="left", fontweight="bold"
+        )
         if show_captions:
             axis.set_xlabel(
                 _grid_metric_caption(
@@ -673,13 +666,12 @@ def build_rate_map_grid_figure(
                     spatial_information_bits=spatial_information_bits,
                     mean_panel_metric_inside_fields=mean_panel_metric_inside_fields,
                     metric_short_label=metric_short_label,
+                    unit_peak=None
+                    if shared_color_scale
+                    else family_limit(rate_map, is_signed=population_is_signed),
                 ),
-                fontsize=7.5,
+                fontsize=7.0,
                 labelpad=2.0,
-            )
-        if not shared_color_scale:
-            attach_gutter_colorbar(
-                figure, axis, mappable=rate_image, norm=unit_norm, label="activity"
             )
         heatmap_axes.append(axis)
 
@@ -688,20 +680,25 @@ def build_rate_map_grid_figure(
         column_index = flat_index % columns
         axes[row_index, column_index].axis("off")
 
-    if (
-        shared_color_scale
-        and common_cmap_name is not None
-        and common_norm is not None
-        and activity_image is not None
-    ):
-        activity_colorbar = figure.colorbar(
-            plt.cm.ScalarMappable(norm=common_norm, cmap=common_cmap_name),
-            ax=axes,
-            shrink=0.72,
-            pad=0.02,
-            location="bottom",
+    if shared_color_scale:
+        bar_cmap_name, bar_norm, bar_label = common_cmap_name, common_norm, "activity"
+    else:
+        bar_cmap_name, bar_norm = style_for_limit(
+            1.0, is_signed=population_is_signed, colormap_mode=colormap_mode
         )
-        activity_colorbar.set_label("activity", fontsize=9)
-        activity_colorbar.ax.tick_params(labelsize=8)
+        bar_label = "activity relative to the unit's peak (white: not visited)"
+    activity_colorbar = figure.colorbar(
+        plt.cm.ScalarMappable(norm=bar_norm, cmap=bar_cmap_name),
+        ax=axes,
+        shrink=0.4,
+        aspect=40,
+        pad=0.02,
+        location="bottom",
+    )
+    activity_colorbar.set_ticks(_colorbar_ticks_for_norm(bar_norm))
+    activity_colorbar.ax.xaxis.set_major_formatter(FormatStrFormatter("%.3g"))
+    activity_colorbar.set_label(bar_label, fontsize=9)
+    activity_colorbar.ax.tick_params(labelsize=8)
+    activity_colorbar.outline.set_visible(False)
 
     return figure, heatmap_axes

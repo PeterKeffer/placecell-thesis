@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import imageio.v2 as imageio
 import matplotlib.pyplot as plt
 import numpy as np
+from PIL import Image
 
 from ..figure_style import apply_publication_style, despine, save_figure
 
@@ -59,8 +59,37 @@ def figure_to_rgb_array(figure: plt.Figure, *, close: bool = True) -> np.ndarray
     return frame
 
 
+def _build_shared_palette(frames: list[np.ndarray]) -> Image.Image:
+    sample_indices = np.unique(np.linspace(0, len(frames) - 1, min(len(frames), 8), dtype=int))
+    samples = [np.asarray(frames[int(idx)], dtype=np.uint8)[::2, ::2] for idx in sample_indices]
+    composite = np.concatenate(samples, axis=0)
+    return Image.fromarray(composite).quantize(
+        colors=256,
+        method=Image.Quantize.MEDIANCUT,
+        dither=Image.Dither.NONE,
+    )
+
+
 def save_gif(path: Path, frames: list[np.ndarray], duration: float = 0.12) -> Path:
-    """Write an animated GIF from RGB frames."""
+    """Write a delta-optimized animated GIF from RGB frames using a shared palette."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    imageio.mimsave(path, frames, duration=duration)
+    if not frames:
+        raise ValueError("save_gif requires at least one frame.")
+    palette = _build_shared_palette(frames)
+    paletted = [
+        Image.fromarray(np.asarray(frame, dtype=np.uint8)).quantize(
+            palette=palette,
+            dither=Image.Dither.NONE,
+        )
+        for frame in frames
+    ]
+    paletted[0].save(
+        path,
+        format="GIF",
+        save_all=True,
+        append_images=paletted[1:],
+        duration=max(1, int(round(duration * 1000.0))),
+        loop=0,
+        optimize=True,
+    )
     return path

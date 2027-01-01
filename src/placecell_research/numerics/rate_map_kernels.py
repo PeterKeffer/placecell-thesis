@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
+import numba
 import numpy as np
-from scipy.ndimage import gaussian_filter, label, rotate
+from scipy.ndimage import gaussian_filter, label
 
 from .work_blocks import run_over_index_blocks
 
@@ -321,7 +323,20 @@ def compute_spatial_bin_assignments(
     return linear_bins, x_edges, y_edges, resolved_bounds
 
 
-_SCATTER_CHUNK_ELEMENT_BUDGET = 1 << 23
+@numba.njit(nogil=True)
+def _scatter_add_unit_block(
+    bin_indices: np.ndarray,
+    rates: np.ndarray,
+    start: int,
+    stop: int,
+    summed: np.ndarray,
+) -> None:
+    """Accumulate per-step rates[step, start:stop] into summed[bin_indices[step], start:stop]."""
+    num_steps = rates.shape[0]
+    for step in range(num_steps):
+        bin_index = bin_indices[step]
+        for unit in range(start, stop):
+            summed[bin_index, unit] += rates[step, unit]
 
 
 def scatter_add_over_units(
@@ -329,27 +344,108 @@ def scatter_add_over_units(
     rates: np.ndarray,
     num_bins: int,
 ) -> np.ndarray:
-    """Sum per-step, per-unit rates into bins (vectorized np.add.at replacement)."""
+    """Sum per-step, per-unit rates into bins (parallel Numba np.add.at replacement)."""
     num_steps, num_units = int(rates.shape[0]), int(rates.shape[1])
-    chunk_width = max(1, min(num_units, _SCATTER_CHUNK_ELEMENT_BUDGET // max(1, num_steps)))
-    chunk_starts = list(range(0, num_units, chunk_width))
-    bin_indices = bin_indices.astype(np.int64, copy=False)
-    summed = np.empty((num_bins, num_units), dtype=np.float64)
+    summed = np.zeros((num_bins, num_units), dtype=np.float64)
+    if num_steps == 0 or num_units == 0:
+        return summed
+    bin_indices_i64 = np.ascontiguousarray(bin_indices, dtype=np.int64)
 
-    def accumulate_chunks(chunk_indices: range) -> None:
-        for chunk_index in chunk_indices:
-            start = chunk_starts[chunk_index]
-            stop = min(start + chunk_width, num_units)
-            width = stop - start
-            flat_codes = bin_indices[:, None] * width + np.arange(width, dtype=np.int64)
-            summed[:, start:stop] = np.bincount(
-                flat_codes.reshape(-1),
-                weights=np.ascontiguousarray(rates[:, start:stop], dtype=np.float64).reshape(-1),
-                minlength=num_bins * width,
-            ).reshape(num_bins, width)
+    def accumulate_unit_block(unit_range: range) -> None:
+        _scatter_add_unit_block(
+            bin_indices_i64,
+            rates,
+            unit_range.start,
+            unit_range.stop,
+            summed,
+        )
 
-    run_over_index_blocks(len(chunk_starts), accumulate_chunks)
+    run_over_index_blocks(num_units, accumulate_unit_block)
     return summed
+
+
+@numba.njit(nogil=True)
+def _scatter_add_clipped_unit_block(
+    bin_indices: np.ndarray,
+    codes: np.ndarray,
+    active_threshold: float,
+    start: int,
+    stop: int,
+    summed: np.ndarray,
+    active_counts: np.ndarray,
+    negative_counts: np.ndarray,
+) -> None:
+    """Accumulate max(code, 0) per bin plus per-unit active and negative counts."""
+    num_steps = codes.shape[0]
+    exact_nonzero = active_threshold == 0.0
+    for step in range(num_steps):
+        bin_index = bin_indices[step]
+        for unit in range(start, stop):
+            value = float(codes[step, unit])
+            if value < 0.0:
+                negative_counts[unit] += 1
+            elif value != 0.0:
+                summed[bin_index, unit] += value
+            if exact_nonzero:
+                if value != 0.0:
+                    active_counts[unit] += 1
+            elif abs(value) > active_threshold:
+                active_counts[unit] += 1
+
+
+def scatter_add_clipped_over_units(
+    bin_indices: np.ndarray,
+    codes: np.ndarray,
+    num_bins: int,
+    *,
+    active_threshold: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Stream non-negative bin sums plus active and negative counts without copying codes."""
+    num_steps, num_units = int(codes.shape[0]), int(codes.shape[1])
+    summed = np.zeros((num_bins, num_units), dtype=np.float64)
+    active_counts = np.zeros(num_units, dtype=np.int64)
+    negative_counts = np.zeros(num_units, dtype=np.int64)
+    if num_steps == 0 or num_units == 0:
+        return summed, active_counts, negative_counts
+    bin_indices_i64 = np.ascontiguousarray(bin_indices, dtype=np.int64)
+
+    def accumulate_unit_block(unit_range: range) -> None:
+        _scatter_add_clipped_unit_block(
+            bin_indices_i64,
+            codes,
+            active_threshold,
+            unit_range.start,
+            unit_range.stop,
+            summed,
+            active_counts,
+            negative_counts,
+        )
+
+    run_over_index_blocks(num_units, accumulate_unit_block)
+    return summed, active_counts, negative_counts
+
+
+@numba.njit(nogil=True)
+def _accumulate_rate_map_activity(
+    values: np.ndarray,
+    linear_bins: np.ndarray,
+    start_index: int,
+    stop_index: int,
+    activity_maps: np.ndarray,
+) -> None:
+    """Accumulate [units, num_bins] activity sums for a unit range in one sequential pass."""
+    num_steps = values.shape[0]
+    width = stop_index - start_index
+    num_bins = activity_maps.shape[1]
+    acc = np.zeros((width, num_bins), dtype=np.float64)
+    for step in range(num_steps):
+        bin_index = linear_bins[step]
+        for local_unit in range(width):
+            acc[local_unit, bin_index] += values[step, start_index + local_unit]
+    for local_unit in range(width):
+        unit = start_index + local_unit
+        for bin_index in range(num_bins):
+            activity_maps[unit, bin_index] = np.float32(acc[local_unit, bin_index])
 
 
 def compute_rate_maps(
@@ -386,20 +482,22 @@ def compute_rate_maps(
 
     activity_maps = np.zeros((num_units, num_bins), dtype=np.float32)
     chunk_size = max(1, min(int(unit_chunk_size), num_units))
-    linear_bins_int = linear_bins.astype(np.int64, copy=False)
-    for start_index in range(0, num_units, chunk_size):
-        stop_index = min(start_index + chunk_size, num_units)
-        chunk_values = values[:, start_index:stop_index].astype(np.float32, copy=False)
-        chunk_width = stop_index - start_index
-        flat_bin_indices = (
-            linear_bins_int[:, None] + np.arange(chunk_width, dtype=np.int64)[None, :] * num_bins
-        )
-        chunk_activity = np.bincount(
-            flat_bin_indices.reshape(-1),
-            weights=chunk_values.reshape(-1).astype(np.float64, copy=False),
-            minlength=chunk_width * num_bins,
-        ).reshape(chunk_width, num_bins)
-        activity_maps[start_index:stop_index] = chunk_activity.astype(np.float32, copy=False)
+    linear_bins_int = np.ascontiguousarray(linear_bins, dtype=np.int64)
+    chunk_starts = list(range(0, num_units, chunk_size))
+
+    def accumulate_chunks(chunk_indices: range) -> None:
+        for chunk_index in chunk_indices:
+            start_index = chunk_starts[chunk_index]
+            stop_index = min(start_index + chunk_size, num_units)
+            _accumulate_rate_map_activity(
+                values,
+                linear_bins_int,
+                start_index,
+                stop_index,
+                activity_maps,
+            )
+
+    run_over_index_blocks(len(chunk_starts), accumulate_chunks)
     activity_maps = activity_maps.reshape(num_units, num_bins_y, num_bins_x)
     if smoothing_sigma > 0.0:
         activity_maps = gaussian_filter(
@@ -597,33 +695,163 @@ def autocorrelogram(rate_map: np.ndarray) -> np.ndarray:
     return autocorr / max(max_abs, 1e-8)
 
 
+def batched_autocorrelograms(rate_maps: np.ndarray) -> np.ndarray:
+    """Compute normalized spatial autocorrelograms for [N, Y, X] rate maps in one FFT."""
+    if rate_maps.ndim != 3:
+        raise ValueError(f"batched_autocorrelograms expects [N, Y, X], got {rate_maps.shape}.")
+    if rate_maps.shape[0] == 0:
+        return np.empty_like(rate_maps, dtype=np.float64)
+    clean = np.nan_to_num(rate_maps, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float64, copy=False)
+    centered = clean - clean.mean(axis=(-2, -1), keepdims=True)
+    fft = np.fft.rfft2(centered, axes=(-2, -1))
+    autocorrs = np.fft.irfft2(fft * np.conj(fft), s=centered.shape[-2:], axes=(-2, -1))
+    autocorrs = np.fft.fftshift(autocorrs, axes=(-2, -1))
+    max_abs = np.max(np.abs(autocorrs), axis=(-2, -1), keepdims=True)
+    return autocorrs / np.maximum(max_abs, 1e-8)
+
+
+_GRIDNESS_ANGLES = (30, 60, 90, 120, 150)
+
+
+@dataclass(frozen=True, slots=True)
+class _GridnessRotationTable:
+    ring_flat_indices: np.ndarray
+    angle_gathers: tuple[
+        tuple[
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+        ],
+        ...,
+    ]
+
+
+@lru_cache(maxsize=32)
+def _gridness_rotation_table(
+    height: int,
+    width: int,
+    inner_radius: float,
+    outer_radius: float,
+) -> _GridnessRotationTable | None:
+    """Precompute bilinear rotation weights onto the ring mask matching scipy.ndimage.rotate."""
+    center_y, center_x = height // 2, width // 2
+    yy, xx = np.indices((height, width), dtype=np.float64)
+    radius = np.sqrt((yy - center_y) ** 2 + (xx - center_x) ** 2)
+    ring_mask = (radius > inner_radius) & (radius < outer_radius)
+    if int(ring_mask.sum()) < 20:
+        return None
+    ring_y = yy[ring_mask]
+    ring_x = xx[ring_mask]
+    ring_flat_indices = (ring_y.astype(np.int64) * width + ring_x.astype(np.int64)).astype(
+        np.int64, copy=False
+    )
+    rot_cy = (height - 1) / 2.0
+    rot_cx = (width - 1) / 2.0
+    dy = ring_y - rot_cy
+    dx = ring_x - rot_cx
+    angle_gathers = []
+    for angle in _GRIDNESS_ANGLES:
+        rad = np.deg2rad(angle)
+        cos_a, sin_a = float(np.cos(rad)), float(np.sin(rad))
+        src_y = np.clip(rot_cy + cos_a * dy + sin_a * dx, 0.0, height - 1.0)
+        src_x = np.clip(rot_cx - sin_a * dy + cos_a * dx, 0.0, width - 1.0)
+        y0 = np.floor(src_y).astype(np.int64)
+        x0 = np.floor(src_x).astype(np.int64)
+        y1 = np.minimum(y0 + 1, height - 1)
+        x1 = np.minimum(x0 + 1, width - 1)
+        wy = src_y - y0
+        wx = src_x - x0
+        i00 = y0 * width + x0
+        i01 = y0 * width + x1
+        i10 = y1 * width + x0
+        i11 = y1 * width + x1
+        w00 = (1.0 - wy) * (1.0 - wx)
+        w01 = (1.0 - wy) * wx
+        w10 = wy * (1.0 - wx)
+        w11 = wy * wx
+        angle_gathers.append((i00, i01, i10, i11, w00, w01, w10, w11))
+    return _GridnessRotationTable(
+        ring_flat_indices=ring_flat_indices,
+        angle_gathers=tuple(angle_gathers),
+    )
+
+
+def batched_gridness_from_autocorrelograms(
+    autocorrs: np.ndarray,
+    inner_radius: float = 3.0,
+    outer_radius: float | None = None,
+) -> np.ndarray:
+    """Sargolini-style hexagonal gridness for [N, Y, X] autocorrelograms."""
+    if autocorrs.ndim != 3:
+        raise ValueError(
+            f"batched_gridness_from_autocorrelograms expects [N, Y, X], got {autocorrs.shape}."
+        )
+    num_maps, height, width = autocorrs.shape
+    if num_maps == 0:
+        return np.empty((0,), dtype=np.float32)
+    resolved_outer = (
+        float(min(height, width) / 2.5) if outer_radius is None else float(outer_radius)
+    )
+    table = _gridness_rotation_table(height, width, float(inner_radius), resolved_outer)
+    if table is None:
+        return np.zeros((num_maps,), dtype=np.float32)
+
+    flat = autocorrs.reshape(num_maps, height * width)
+    reference = flat[:, table.ring_flat_indices]
+    ref_centered = reference - reference.mean(axis=1, keepdims=True)
+    ref_std = np.sqrt(np.mean(ref_centered * ref_centered, axis=1))
+    ref_norm = np.sqrt(np.sum(ref_centered * ref_centered, axis=1))
+    ref_valid = ref_std >= 1e-8
+
+    correlations = np.zeros((len(_GRIDNESS_ANGLES), num_maps), dtype=np.float64)
+    for angle_index, (i00, i01, i10, i11, w00, w01, w10, w11) in enumerate(table.angle_gathers):
+        candidate = (
+            flat[:, i00] * w00 + flat[:, i01] * w01 + flat[:, i10] * w10 + flat[:, i11] * w11
+        )
+        cand_centered = candidate - candidate.mean(axis=1, keepdims=True)
+        cand_std = np.sqrt(np.mean(cand_centered * cand_centered, axis=1))
+        cand_norm = np.sqrt(np.sum(cand_centered * cand_centered, axis=1))
+        valid = ref_valid & (cand_std >= 1e-8)
+        if np.any(valid):
+            dot = np.sum(ref_centered[valid] * cand_centered[valid], axis=1)
+            correlations[angle_index, valid] = dot / (ref_norm[valid] * cand_norm[valid])
+
+    scores = (correlations[1] + correlations[3]) / 2.0 - (
+        correlations[0] + correlations[2] + correlations[4]
+    ) / 3.0
+    return scores.astype(np.float32, copy=False)
+
+
+def batched_gridness_scores(
+    rate_maps: np.ndarray,
+    inner_radius: float = 3.0,
+    outer_radius: float | None = None,
+) -> np.ndarray:
+    """Hexagonal gridness for [N, Y, X] rate maps in one batched FFT + gather pass."""
+    return batched_gridness_from_autocorrelograms(
+        batched_autocorrelograms(rate_maps),
+        inner_radius=inner_radius,
+        outer_radius=outer_radius,
+    )
+
+
 def gridness_from_autocorrelogram(
     autocorr: np.ndarray,
     inner_radius: float = 3.0,
     outer_radius: float | None = None,
 ) -> float:
     """Sargolini-style hexagonal gridness scored on a given autocorrelogram."""
-    center_y, center_x = np.array(autocorr.shape) // 2
-    yy, xx = np.indices(autocorr.shape)
-    radius = np.sqrt((yy - center_y) ** 2 + (xx - center_x) ** 2)
-    if outer_radius is None:
-        outer_radius = min(autocorr.shape) / 2.5
-    ring_mask = (radius > inner_radius) & (radius < outer_radius)
-    if ring_mask.sum() < 20:
-        return 0.0
-
-    reference = autocorr[ring_mask]
-    correlations: dict[int, float] = {}
-    for angle in (30, 60, 90, 120, 150):
-        rotated = rotate(autocorr, angle=angle, reshape=False, order=1, mode="nearest")
-        candidate = rotated[ring_mask]
-        if np.std(reference) < 1e-8 or np.std(candidate) < 1e-8:
-            correlations[angle] = 0.0
-        else:
-            correlations[angle] = float(np.corrcoef(reference, candidate)[0, 1])
     return float(
-        (correlations[60] + correlations[120]) / 2.0
-        - (correlations[30] + correlations[90] + correlations[150]) / 3.0
+        batched_gridness_from_autocorrelograms(
+            autocorr[None, :, :],
+            inner_radius=inner_radius,
+            outer_radius=outer_radius,
+        )[0]
     )
 
 

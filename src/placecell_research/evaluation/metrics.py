@@ -7,7 +7,10 @@ from typing import Any
 import numpy as np
 
 from placecell_research.numerics.circular import circular_vector, peak_to_mean
-from placecell_research.numerics.rate_map_kernels import scatter_add_over_units
+from placecell_research.numerics.rate_map_kernels import (
+    every_step_valid,
+    scatter_add_clipped_over_units,
+)
 
 
 def compute_heading_tuning_shape_eval_metrics(
@@ -22,22 +25,29 @@ def compute_heading_tuning_shape_eval_metrics(
 ) -> dict[str, float]:
     """Global heading-tuning shape metrics for distinguishing one-peak vs 180-degree tuning."""
     num_units = int(representation_array.shape[-1])
-    valid_flat = valid_array.reshape(-1).astype(bool)
-    codes = representation_array.reshape(-1, num_units)[valid_flat]
-    headings = heading_array.reshape(-1)[valid_flat]
+    codes = representation_array.reshape(-1, num_units)
+    headings = heading_array.reshape(-1)
+    if not every_step_valid(valid_array):
+        valid_flat = valid_array.reshape(-1).astype(bool, copy=False)
+        codes = codes[valid_flat]
+        headings = headings[valid_flat]
     if codes.shape[0] == 0:
         return {
             "validation.heading_tuning_total_units": float(num_units),
             "validation.heading_tuning_assessable_units": 0.0,
         }
 
-    rates = np.clip(codes, 0.0, None).astype(np.float64)
-    fire_rate = (codes != 0).mean(axis=0)
     heading_bins = (
         np.floor((headings % (2.0 * np.pi)) / ((2.0 * np.pi) / num_heading_bins)).astype(int)
     ) % num_heading_bins
     occupancy = np.bincount(heading_bins, minlength=num_heading_bins).astype(np.float64)
-    activity = scatter_add_over_units(heading_bins, rates, num_heading_bins)
+    activity, active_counts, _ = scatter_add_clipped_over_units(
+        heading_bins,
+        codes,
+        num_heading_bins,
+        active_threshold=0.0,
+    )
+    fire_rate = active_counts / float(codes.shape[0])
     with np.errstate(divide="ignore", invalid="ignore"):
         heading_mean = activity / occupancy[:, None]
 

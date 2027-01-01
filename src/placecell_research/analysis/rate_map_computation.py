@@ -22,7 +22,7 @@ from .rate_map_metrics import (
 def _normalize_rate_map_colormap_mode(raw_value: object) -> str:
     normalized_value = str(raw_value).strip().lower()
     if normalized_value in {
-        "reds",
+        "activity",
         "inferno",
         "turbo",
         "viridis",
@@ -33,7 +33,7 @@ def _normalize_rate_map_colormap_mode(raw_value: object) -> str:
         "auto",
     }:
         return normalized_value
-    return "reds"
+    return "activity"
 
 
 def normalize_panel_reliability_metric(raw_value: object) -> str:
@@ -141,7 +141,7 @@ def use_shared_rate_map_color_scale(config: dict) -> bool:
 
 
 def resolve_rate_map_colormap_mode(config: dict) -> str:
-    return _normalize_rate_map_colormap_mode(config.get("rate_map_colormap_mode", "reds"))
+    return _normalize_rate_map_colormap_mode(config.get("rate_map_colormap_mode", "activity"))
 
 
 @dataclass(frozen=True, slots=True)

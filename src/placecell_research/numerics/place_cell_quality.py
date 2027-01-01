@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+import numba
 import numpy as np
 
 from ..utils.angles import wrap_radians
@@ -78,11 +79,61 @@ def spatial_coherence(rate_map: np.ndarray, epsilon: float = 1e-8) -> float:
     return float((centered_values @ centered_neighbors) / denominator)
 
 
-def batched_spatial_coherence(rate_maps: np.ndarray) -> np.ndarray:
+def batched_spatial_coherence(rate_maps: np.ndarray, epsilon: float = 1e-8) -> np.ndarray:
     """Return spatial coherence for [N, Y, X] rate maps."""
     if rate_maps.ndim != 3:
         raise ValueError(f"batched_spatial_coherence expects [N, Y, X], got {rate_maps.shape}.")
-    return np.asarray([spatial_coherence(rate_map) for rate_map in rate_maps], dtype=np.float32)
+    num_units = rate_maps.shape[0]
+    if num_units == 0:
+        return np.empty((0,), dtype=np.float32)
+
+    finite = np.isfinite(rate_maps)
+    safe_maps = np.where(finite, rate_maps, 0.0).astype(np.float32, copy=False)
+    finite_int = finite.astype(np.int32)
+
+    neighbor_sum = np.zeros_like(safe_maps, dtype=np.float32)
+    neighbor_count = np.zeros(rate_maps.shape, dtype=np.int32)
+
+    neighbor_sum[:, 1:, :] += safe_maps[:, :-1, :]
+    neighbor_count[:, 1:, :] += finite_int[:, :-1, :]
+
+    neighbor_sum[:, :-1, :] += safe_maps[:, 1:, :]
+    neighbor_count[:, :-1, :] += finite_int[:, 1:, :]
+
+    neighbor_sum[:, :, 1:] += safe_maps[:, :, :-1]
+    neighbor_count[:, :, 1:] += finite_int[:, :, :-1]
+
+    neighbor_sum[:, :, :-1] += safe_maps[:, :, 1:]
+    neighbor_count[:, :, :-1] += finite_int[:, :, 1:]
+
+    valid_pairs = finite & (neighbor_count > 0)
+    pair_counts = valid_pairs.sum(axis=(1, 2))
+    any_finite = finite.any(axis=(1, 2))
+
+    neighbor_mean = np.divide(
+        neighbor_sum,
+        neighbor_count,
+        out=np.zeros_like(neighbor_sum, dtype=np.float32),
+        where=neighbor_count > 0,
+    )
+    masked_values = np.where(valid_pairs, safe_maps, 0.0)
+    masked_neighbors = np.where(valid_pairs, neighbor_mean, 0.0)
+    safe_counts = np.maximum(pair_counts, 1).astype(np.float32)[:, None, None]
+    value_mean = masked_values.sum(axis=(1, 2), keepdims=True) / safe_counts
+    neighbor_avg = masked_neighbors.sum(axis=(1, 2), keepdims=True) / safe_counts
+
+    centered_values = np.where(valid_pairs, masked_values - value_mean, 0.0)
+    centered_neighbors = np.where(valid_pairs, masked_neighbors - neighbor_avg, 0.0)
+    numerator = (centered_values * centered_neighbors).sum(axis=(1, 2))
+    denominator = np.sqrt(
+        np.square(centered_values).sum(axis=(1, 2)) * np.square(centered_neighbors).sum(axis=(1, 2))
+    )
+
+    scores = np.zeros(num_units, dtype=np.float32)
+    scorable = (pair_counts >= 2) & (denominator > epsilon)
+    scores[scorable] = (numerator[scorable] / denominator[scorable]).astype(np.float32, copy=False)
+    scores[~any_finite] = np.nan
+    return scores
 
 
 def _position_bin_indices(flat_positions: np.ndarray, bins_per_axis: int) -> np.ndarray:
@@ -94,22 +145,105 @@ def _position_bin_indices(flat_positions: np.ndarray, bins_per_axis: int) -> np.
     return scaled[:, 1] * bins_per_axis + scaled[:, 0]
 
 
-def _multiple_correlation(
-    centered_units: np.ndarray,
+def _orthonormal_regressor_basis(
     centered_regressors: np.ndarray,
+    tolerance: float = 1e-12,
+) -> np.ndarray:
+    """Orthonormal column basis for a small [T, K] regressor matrix, computed once in float64."""
+    left_vectors, singular_values, _ = np.linalg.svd(
+        centered_regressors.astype(np.float64, copy=False),
+        full_matrices=False,
+    )
+    if singular_values.size == 0 or float(singular_values[0]) <= tolerance:
+        return np.empty((centered_regressors.shape[0], 0), dtype=np.float32)
+    keep = singular_values > float(singular_values[0]) * tolerance
+    return np.ascontiguousarray(left_vectors[:, keep], dtype=np.float32)
+
+
+def _multiple_correlation_from_basis(
+    centered_units: np.ndarray,
+    unit_sum_of_squares: np.ndarray,
+    orthonormal_basis: np.ndarray,
     epsilon: float = 1e-8,
 ) -> np.ndarray:
-    """Per-unit multiple correlation R against the joint regressor set."""
-    coefficients, *_ = np.linalg.lstsq(centered_regressors, centered_units, rcond=None)
-    fitted = centered_regressors @ coefficients
-    residual_sum_of_squares = np.square(centered_units - fitted).sum(axis=0)
-    total_sum_of_squares = np.square(centered_units).sum(axis=0)
-    r_squared = np.zeros(centered_units.shape[1], dtype=np.float32)
+    """Per-unit multiple correlation R using a precomputed orthonormal regressor basis."""
+    if orthonormal_basis.shape[1] == 0:
+        return np.zeros(centered_units.shape[1], dtype=np.float32)
+    projections = (orthonormal_basis.T @ centered_units).astype(np.float64, copy=False)
+    fitted_sum_of_squares = np.square(projections).sum(axis=0)
+    total_sum_of_squares = unit_sum_of_squares.astype(np.float64, copy=False)
+    r_squared = np.zeros(centered_units.shape[1], dtype=np.float64)
     well_defined = total_sum_of_squares > epsilon
-    r_squared[well_defined] = 1.0 - (
-        residual_sum_of_squares[well_defined] / total_sum_of_squares[well_defined]
+    r_squared[well_defined] = (
+        fitted_sum_of_squares[well_defined] / total_sum_of_squares[well_defined]
     )
     return np.sqrt(np.clip(r_squared, 0.0, 1.0)).astype(np.float32, copy=False)
+
+
+@numba.njit(nogil=True)
+def _residualize_and_project_unit_block(
+    flattened: np.ndarray,
+    bin_indices: np.ndarray,
+    bin_counts: np.ndarray,
+    centered_time: np.ndarray,
+    has_disp: bool,
+    centered_disp: np.ndarray,
+    heading_basis: np.ndarray,
+    start: int,
+    stop: int,
+    unit_sum_of_squares: np.ndarray,
+    time_cross: np.ndarray,
+    disp_cross: np.ndarray,
+    heading_projections: np.ndarray,
+) -> None:
+    """Subtract position-bin means on the fly and accumulate confound dot products."""
+    num_steps = flattened.shape[0]
+    num_bins = bin_counts.shape[0]
+    width = stop - start
+    heading_rank = heading_basis.shape[1]
+
+    bin_sums = np.zeros((num_bins, width), dtype=np.float64)
+    for step in range(num_steps):
+        bin_index = bin_indices[step]
+        for local_unit in range(width):
+            bin_sums[bin_index, local_unit] += flattened[step, start + local_unit]
+
+    bin_means = np.zeros((num_bins, width), dtype=np.float32)
+    for bin_index in range(num_bins):
+        count = bin_counts[bin_index]
+        if count > 0:
+            inv_count = 1.0 / count
+            for local_unit in range(width):
+                bin_means[bin_index, local_unit] = bin_sums[bin_index, local_unit] * inv_count
+
+    unit_ss = np.zeros(width, dtype=np.float64)
+    t_cross = np.zeros(width, dtype=np.float64)
+    d_cross = np.zeros(width, dtype=np.float64)
+    h_proj = np.zeros((heading_rank, width), dtype=np.float64)
+
+    for step in range(num_steps):
+        bin_index = bin_indices[step]
+        t_val = centered_time[step]
+        d_val = centered_disp[step] if has_disp else 0.0
+        for local_unit in range(width):
+            residual = np.float64(
+                np.float32(flattened[step, start + local_unit] - bin_means[bin_index, local_unit])
+            )
+            unit_ss[local_unit] += residual * residual
+            t_cross[local_unit] += residual * t_val
+            if has_disp:
+                d_cross[local_unit] += residual * d_val
+            for k in range(heading_rank):
+                h_proj[k, local_unit] += residual * heading_basis[step, k]
+
+    for local_unit in range(width):
+        unit = start + local_unit
+        unit_sum_of_squares[unit] = np.float32(unit_ss[local_unit])
+        time_cross[unit] = np.float32(t_cross[local_unit])
+        if has_disp:
+            disp_cross[unit] = np.float32(d_cross[local_unit])
+        for k in range(heading_rank):
+            heading_projections[k, unit] = h_proj[k, local_unit]
 
 
 @dataclass(slots=True)
@@ -231,29 +365,79 @@ def compute_available_confound_scores(
         heading_values = _position_bin_residuals(heading_components, layout)
         centered_heading = heading_values - heading_values.mean(axis=0, keepdims=True)
 
-    heading_score = np.full(num_units, np.nan, dtype=np.float32)
-    centered_units = np.empty((num_steps, num_units), dtype=np.float32)
+    heading_basis = (
+        _orthonormal_regressor_basis(centered_heading).astype(np.float64, copy=False)
+        if centered_heading is not None
+        else np.empty((num_steps, 0), dtype=np.float64)
+    )
+    bin_indices_i64 = np.ascontiguousarray(layout.bin_indices, dtype=np.int64)
+    bin_counts = np.bincount(bin_indices_i64, minlength=layout.num_bins_total).astype(
+        np.int64, copy=False
+    )
+    centered_time = np.ascontiguousarray(time_index - time_index.mean(), dtype=np.float64)
+    has_disp = step_displacement is not None
+    centered_disp = (
+        np.ascontiguousarray(step_displacement - step_displacement.mean(), dtype=np.float64)
+        if has_disp
+        else np.empty(0, dtype=np.float64)
+    )
+
     unit_sum_of_squares = np.empty(num_units, dtype=np.float32)
+    time_cross = np.empty(num_units, dtype=np.float32)
+    disp_cross = np.empty(num_units, dtype=np.float32)
+    heading_projections = np.empty((heading_basis.shape[1], num_units), dtype=np.float64)
     unit_chunks = _confound_unit_chunks(num_units, num_steps)
 
-    def center_and_regress_unit_chunks(chunk_indices: range) -> None:
+    def residualize_and_project(chunk_indices: range) -> None:
         for chunk_index in chunk_indices:
             start, stop = unit_chunks[chunk_index]
-            residual_units = _subtract_position_bin_means(flattened[:, start:stop], layout)
-            chunk_centered = residual_units - residual_units.mean(axis=0, keepdims=True)
-            centered_units[:, start:stop] = chunk_centered
-            unit_sum_of_squares[start:stop] = np.sum(np.square(chunk_centered.T), axis=1)
-            if centered_heading is not None:
-                heading_score[start:stop] = _multiple_correlation(chunk_centered, centered_heading)
+            _residualize_and_project_unit_block(
+                flattened,
+                bin_indices_i64,
+                bin_counts,
+                centered_time,
+                has_disp,
+                centered_disp,
+                heading_basis,
+                start,
+                stop,
+                unit_sum_of_squares,
+                time_cross,
+                disp_cross,
+                heading_projections,
+            )
 
-    run_over_index_blocks(len(unit_chunks), center_and_regress_unit_chunks)
+    run_over_index_blocks(len(unit_chunks), residualize_and_project)
 
-    centered_unit_major = centered_units.T
-    time_score = _confound_correlation(centered_unit_major, unit_sum_of_squares, time_index)
+    if centered_heading is None:
+        heading_score = np.full(num_units, np.nan, dtype=np.float32)
+    elif heading_basis.shape[1] == 0:
+        heading_score = np.zeros(num_units, dtype=np.float32)
+    else:
+        fitted_ss = np.square(heading_projections).sum(axis=0)
+        total_ss = unit_sum_of_squares.astype(np.float64, copy=False)
+        r_squared = np.zeros(num_units, dtype=np.float64)
+        well_defined = total_ss > 1e-8
+        r_squared[well_defined] = fitted_ss[well_defined] / total_ss[well_defined]
+        heading_score = np.sqrt(np.clip(r_squared, 0.0, 1.0)).astype(np.float32, copy=False)
+
+    time_score = np.abs(
+        correlation_from_centered_parts(
+            time_cross,
+            unit_sum_of_squares,
+            float(np.square(centered_time).sum()),
+        )
+    )
     step_displacement_score = (
         np.full(num_units, np.nan, dtype=np.float32)
-        if step_displacement is None
-        else _confound_correlation(centered_unit_major, unit_sum_of_squares, step_displacement)
+        if not has_disp
+        else np.abs(
+            correlation_from_centered_parts(
+                disp_cross,
+                unit_sum_of_squares,
+                float(np.square(centered_disp).sum()),
+            )
+        )
     )
     max_available_confound_score = np.fmax.reduce(
         [step_displacement_score, heading_score, time_score]

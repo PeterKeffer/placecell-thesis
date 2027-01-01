@@ -22,6 +22,9 @@ from .context_channels import allowed_context_channel_hint, is_context_channel
 
 PYDANTIC_CONFIG = ConfigDict(validate_assignment=True, extra="forbid")
 ContextChannel = str
+TrainingAcceleration = Literal[
+    "native", "mps_fused", "mps_mixed", "cuda_graph", "cuda_fused", "cuda_mixed"
+]
 
 
 def dump_config(value: Any) -> dict[str, Any]:
@@ -716,6 +719,7 @@ class SparsifierConfig:
     kwinners_k_anneal_start: int = Field(default=0, ge=0)
     kwinners_k_anneal_steps: int = Field(default=0, ge=0)
     kwinners_binarize: bool = False
+    kwinners_normalize_output: bool = False
     grouped_num_groups: int = Field(default=1, ge=1)
     grouped_group_bias_rate: float = Field(default=0.0, ge=0.0)
     lateral_inhibition_strength: float = Field(default=0.5, ge=0.0)
@@ -811,6 +815,7 @@ class SparsifierConfig:
             "kwinners_k_anneal_start": (self.kwinners_k_anneal_start, 0),
             "kwinners_k_anneal_steps": (self.kwinners_k_anneal_steps, 0),
             "kwinners_binarize": (self.kwinners_binarize, False),
+            "kwinners_normalize_output": (self.kwinners_normalize_output, False),
         }
         set_knobs = sorted(
             name for name, (value, default) in kwinners_knobs.items() if value != default
@@ -992,6 +997,7 @@ class SpatialTrainingConfig:
     lr_schedule: Literal["constant", "cosine"] = "constant"
     lr_warmup_epochs: int = Field(default=0, ge=0)
     allow_tf32: bool = True
+    acceleration: TrainingAcceleration = "native"
     device: str = "auto"
     selection: SelectionPolicyConfig = field(default_factory=SelectionPolicyConfig)
     phases: list[PhaseConfig] = field(default_factory=list)
@@ -1376,7 +1382,6 @@ class AnalysisConfig:
     head_direction_min_fire_rate: float = Field(default=0.01, ge=0.0, le=1.0)
 
     place_field_overlay_active_threshold: float = 0.0
-    place_field_overlay_blend_mode: Literal["max", "additive", "alpha"] = "max"
     place_field_overlay_max_cells: int = Field(default=20, ge=0)
     place_field_overlay_max_frames: int = Field(default=240, ge=1)
     place_field_overlay_kwinners_k_fraction: float | None = Field(default=None, ge=0.0, le=1.0)
@@ -1422,8 +1427,8 @@ class AnalysisConfig:
     )
     rate_map_shared_color_scale: bool = False
     rate_map_colormap_mode: Literal[
-        "reds", "inferno", "turbo", "viridis", "magma", "cividis", "coolwarm", "plasma", "auto"
-    ] = "reds"
+        "activity", "inferno", "turbo", "viridis", "magma", "cividis", "coolwarm", "plasma", "auto"
+    ] = "activity"
     rate_map_panel_metric_fill_sigma_bins: float = Field(default=1.0, ge=0.0)
     decode_train_fraction: float = Field(default=0.8, gt=0.0, lt=1.0)
     decode_ridge_alpha: float = Field(default=1e-3, ge=0.0)
@@ -1490,6 +1495,12 @@ class AnalysisConfig:
     manifold_trustworthiness_neighbors: int = Field(default=15, ge=1)
     manifold_random_seed: int = 42
     isomap_n_neighbors: int = Field(default=10, ge=2)
+    anchormap_preset: Literal["default", "global", "local"] = "default"
+    anchormap_device: Literal["auto", "cuda", "cpu"] = "auto"
+    anchormap_perplexity: float | None = Field(default=None, gt=0.0)
+    anchormap_n_neighbors: int | None = Field(default=None, ge=2)
+    anchormap_global_target: Literal["test", "auto", "euclidean", "geodesic"] | None = None
+    anchormap_n_jobs: int | None = Field(default=None, ge=1)
     neighborhood_preservation_neighbors: int = Field(default=15, ge=1)
     neighborhood_preservation_max_points: int = Field(default=4096, ge=4)
     neighborhood_preservation_pool_num_bins_x: int = Field(default=20, ge=1)

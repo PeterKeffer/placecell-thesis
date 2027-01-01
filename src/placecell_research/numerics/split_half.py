@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
+import numba
 import numpy as np
 
 from .bin_maps import (
@@ -11,9 +14,28 @@ from .bin_maps import (
 )
 from .occupancy import (
     EpisodeBinStatistics,
-    iter_episode_activity_sum_chunks,
+    episode_activity_sums,
     prepare_episode_bin_statistics,
+    unit_chunk_ranges,
 )
+from .work_blocks import run_over_index_blocks
+
+
+@dataclass(slots=True)
+class BalancedSplitSupports:
+    """Pre-packed masks and safe half occupancies for multi-split rate-map correlations."""
+
+    first_half_indices: np.ndarray
+    first_half_counts: np.ndarray
+    safe_first_occupancies: np.ndarray
+    safe_second_occupancies: np.ndarray
+    support_masks: np.ndarray
+
+    def __bool__(self) -> bool:
+        return self.first_half_counts.shape[0] > 0
+
+    def __len__(self) -> int:
+        return int(self.first_half_counts.shape[0])
 
 
 def _balanced_split_masks(
@@ -43,9 +65,12 @@ def prepare_balanced_split_supports(
     minimum_episodes_per_half: int,
     num_random_splits: int,
     rng_seed: int,
-) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
-    """Per-split (mask, support mask, safe half occupancies) for multi-split correlations."""
-    split_supports: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+) -> BalancedSplitSupports:
+    """Pre-packed split masks, support masks, and safe half occupancies."""
+    first_half_episode_lists: list[np.ndarray] = []
+    support_masks: list[np.ndarray] = []
+    safe_first_occupancies: list[np.ndarray] = []
+    safe_second_occupancies: list[np.ndarray] = []
     for split_mask in _balanced_split_masks(step_counts.shape[0], num_random_splits, rng_seed):
         first_visits = np.sum(step_counts[split_mask] > 0, axis=0, dtype=np.int32)
         second_visits = np.sum(step_counts[~split_mask] > 0, axis=0, dtype=np.int32)
@@ -55,32 +80,75 @@ def prepare_balanced_split_supports(
         ).reshape(num_bins_y, num_bins_x)
         if not support_mask.any():
             continue
-        split_supports.append(
-            (
-                split_mask,
-                support_mask,
-                smoothed_safe_occupancy(
-                    step_counts[split_mask].sum(axis=0, dtype=np.float32),
-                    num_bins_y=num_bins_y,
-                    num_bins_x=num_bins_x,
-                    smoothing_sigma=smoothing_sigma,
-                    min_occupancy=min_occupancy,
-                ),
-                smoothed_safe_occupancy(
-                    step_counts[~split_mask].sum(axis=0, dtype=np.float32),
-                    num_bins_y=num_bins_y,
-                    num_bins_x=num_bins_x,
-                    smoothing_sigma=smoothing_sigma,
-                    min_occupancy=min_occupancy,
-                ),
+        first_half_episode_lists.append(np.flatnonzero(split_mask).astype(np.int32, copy=False))
+        support_masks.append(support_mask)
+        safe_first_occupancies.append(
+            smoothed_safe_occupancy(
+                step_counts[split_mask].sum(axis=0, dtype=np.float32),
+                num_bins_y=num_bins_y,
+                num_bins_x=num_bins_x,
+                smoothing_sigma=smoothing_sigma,
+                min_occupancy=min_occupancy,
             )
         )
-    return split_supports
+        safe_second_occupancies.append(
+            smoothed_safe_occupancy(
+                step_counts[~split_mask].sum(axis=0, dtype=np.float32),
+                num_bins_y=num_bins_y,
+                num_bins_x=num_bins_x,
+                smoothing_sigma=smoothing_sigma,
+                min_occupancy=min_occupancy,
+            )
+        )
+    if not first_half_episode_lists:
+        return BalancedSplitSupports(
+            first_half_indices=np.empty((0, 0), dtype=np.int32),
+            first_half_counts=np.empty((0,), dtype=np.int32),
+            safe_first_occupancies=np.empty((0, num_bins_y, num_bins_x), dtype=np.float32),
+            safe_second_occupancies=np.empty((0, num_bins_y, num_bins_x), dtype=np.float32),
+            support_masks=np.empty((0, num_bins_y, num_bins_x), dtype=bool),
+        )
+    max_half = max(int(indices.size) for indices in first_half_episode_lists)
+    first_half_indices = np.zeros((len(first_half_episode_lists), max_half), dtype=np.int32)
+    first_half_counts = np.empty((len(first_half_episode_lists),), dtype=np.int32)
+    for split_index, indices in enumerate(first_half_episode_lists):
+        first_half_indices[split_index, : indices.size] = indices
+        first_half_counts[split_index] = indices.size
+    return BalancedSplitSupports(
+        first_half_indices=first_half_indices,
+        first_half_counts=first_half_counts,
+        safe_first_occupancies=np.stack(safe_first_occupancies),
+        safe_second_occupancies=np.stack(safe_second_occupancies),
+        support_masks=np.stack(support_masks),
+    )
+
+
+@numba.njit(nogil=True)
+def _sum_first_half_splits(
+    chunk_activity_sums: np.ndarray,
+    first_half_indices: np.ndarray,
+    first_half_counts: np.ndarray,
+    first_half_sums: np.ndarray,
+) -> None:
+    """Sum selected first-half episodes per split without BLAS thread contention."""
+    num_splits = first_half_counts.shape[0]
+    chunk_width, _num_episodes, num_bins = chunk_activity_sums.shape
+    for split_index in range(num_splits):
+        count = first_half_counts[split_index]
+        for unit in range(chunk_width):
+            for bin_index in range(num_bins):
+                first_half_sums[split_index, unit, bin_index] = 0.0
+            for idx in range(count):
+                ep = first_half_indices[split_index, idx]
+                for bin_index in range(num_bins):
+                    first_half_sums[split_index, unit, bin_index] += chunk_activity_sums[
+                        unit, ep, bin_index
+                    ]
 
 
 def accumulate_multi_split_correlations(
     chunk_activity_sums: np.ndarray,
-    split_supports: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
+    split_supports: BalancedSplitSupports,
     correlation_sums: np.ndarray,
     correlation_counts: np.ndarray,
     *,
@@ -91,35 +159,47 @@ def accumulate_multi_split_correlations(
     """Add each supported split's rate-map correlation into the running per-unit sums."""
     if not split_supports:
         return
-    half_activity_sums: list[np.ndarray] = []
-    safe_half_occupancies: list[np.ndarray] = []
-    supported_half_bins: list[np.ndarray] = []
-    for split_mask, support_mask, safe_first_occupancy, safe_second_occupancy in split_supports:
-        half_activity_sums.append(
-            chunk_activity_sums[:, split_mask, :].sum(axis=1, dtype=np.float32)
-        )
-        half_activity_sums.append(
-            chunk_activity_sums[:, ~split_mask, :].sum(axis=1, dtype=np.float32)
-        )
-        safe_half_occupancies += [safe_first_occupancy, safe_second_occupancy]
-        supported_half_bins += [support_mask, support_mask]
+    num_splits = len(split_supports)
+    chunk_width, _num_episodes, num_bins = chunk_activity_sums.shape
+    first_half_sums = np.empty((num_splits, chunk_width, num_bins), dtype=np.float32)
+    _sum_first_half_splits(
+        chunk_activity_sums,
+        split_supports.first_half_indices,
+        split_supports.first_half_counts,
+        first_half_sums,
+    )
+    total_sums = chunk_activity_sums.sum(axis=1, dtype=np.float32)
 
-    half_maps = (
-        smooth_flat_bin_maps(
-            np.stack(half_activity_sums),
+    if smoothing_sigma > 0.0:
+        smoothed_first = smooth_flat_bin_maps(
+            first_half_sums,
             num_bins_y=num_bins_y,
             num_bins_x=num_bins_x,
             smoothing_sigma=smoothing_sigma,
         )
-        / np.stack(safe_half_occupancies)[:, None, :, :]
-    )
-    half_maps = np.where(np.stack(supported_half_bins)[:, None, :, :], half_maps, np.nan)
+        smoothed_total = smooth_flat_bin_maps(
+            total_sums,
+            num_bins_y=num_bins_y,
+            num_bins_x=num_bins_x,
+            smoothing_sigma=smoothing_sigma,
+        )
+        smoothed_second = smoothed_total[None, :, :, :] - smoothed_first
+    else:
+        smoothed_first = first_half_sums.reshape(num_splits, chunk_width, num_bins_y, num_bins_x)
+        smoothed_second = (total_sums[None, :, :] - first_half_sums).reshape(
+            num_splits, chunk_width, num_bins_y, num_bins_x
+        )
 
-    chunk_width = chunk_activity_sums.shape[0]
+    first_maps = smoothed_first / split_supports.safe_first_occupancies[:, None, :, :]
+    second_maps = smoothed_second / split_supports.safe_second_occupancies[:, None, :, :]
+    support = split_supports.support_masks[:, None, :, :]
+    first_maps = np.where(support, first_maps, np.nan)
+    second_maps = np.where(support, second_maps, np.nan)
+
     split_correlations = batched_masked_map_correlation(
-        half_maps[0::2].reshape(-1, num_bins_y, num_bins_x),
-        half_maps[1::2].reshape(-1, num_bins_y, num_bins_x),
-    ).reshape(len(split_supports), chunk_width)
+        first_maps.reshape(-1, num_bins_y, num_bins_x),
+        second_maps.reshape(-1, num_bins_y, num_bins_x),
+    ).reshape(num_splits, chunk_width)
     for correlations in split_correlations:
         finite = np.isfinite(correlations)
         correlation_sums[finite] += correlations[finite]
@@ -179,17 +259,21 @@ def compute_split_half_rate_map_correlations(
     )
     correlation_sums = np.zeros((statistics.num_units,), dtype=np.float64)
     correlation_counts = np.zeros((statistics.num_units,), dtype=np.int64)
-    for start_index, stop_index, chunk_activity_sums in iter_episode_activity_sum_chunks(
-        statistics,
-        unit_chunk_size=unit_chunk_size,
-    ):
-        accumulate_multi_split_correlations(
-            chunk_activity_sums,
-            split_supports,
-            correlation_sums[start_index:stop_index],
-            correlation_counts[start_index:stop_index],
-            num_bins_y=num_bins_y,
-            num_bins_x=num_bins_x,
-            smoothing_sigma=smoothing_sigma,
-        )
+    unit_chunk_bounds = unit_chunk_ranges(statistics.num_units, unit_chunk_size)
+
+    def process_chunks(chunk_indices: range) -> None:
+        for chunk_index in chunk_indices:
+            start_index, stop_index = unit_chunk_bounds[chunk_index]
+            chunk_activity_sums = episode_activity_sums(statistics, start_index, stop_index)
+            accumulate_multi_split_correlations(
+                chunk_activity_sums,
+                split_supports,
+                correlation_sums[start_index:stop_index],
+                correlation_counts[start_index:stop_index],
+                num_bins_y=num_bins_y,
+                num_bins_x=num_bins_x,
+                smoothing_sigma=smoothing_sigma,
+            )
+
+    run_over_index_blocks(len(unit_chunk_bounds), process_chunks)
     return finalize_multi_split_correlations(correlation_sums, correlation_counts)

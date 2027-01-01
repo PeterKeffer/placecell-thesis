@@ -4,7 +4,22 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import matplotlib
 import matplotlib.pyplot as plt
+from matplotlib.colors import LinearSegmentedColormap
+
+FLOOR = "#EFE8DB"
+INK = "#1F1B17"
+MUTED = "#6B6157"
+TEAL = "#2A7A6F"
+CLAY = "#B4533A"
+GRID = "#DCD3C4"
+
+ACTIVITY_COLORMAP = "placecell_activity"
+# Registered on import so that render-pool processes, which import this module, know it too.
+matplotlib.colormaps.register(
+    LinearSegmentedColormap.from_list(ACTIVITY_COLORMAP, [FLOOR, "#9CC5BD", TEAL, "#1F3B36"])
+)
 
 
 def apply_publication_style() -> None:

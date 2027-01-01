@@ -88,6 +88,8 @@ analysis:
         - topology_umap_pooled
         - topology_mds_pooled
         - topology_isomap_pooled
+        - topology_anchormap_steps
+        - topology_anchormap_pooled
         - transition_geometry_graph
         - transition_geometry_alignment
         - transition_geometry_panel
@@ -121,6 +123,8 @@ analysis:
         - topology_umap_pooled
         - topology_mds_pooled
         - topology_isomap_pooled
+        - topology_anchormap_steps
+        - topology_anchormap_pooled
         - transition_geometry_graph
         - transition_geometry_alignment
         - transition_geometry_panel

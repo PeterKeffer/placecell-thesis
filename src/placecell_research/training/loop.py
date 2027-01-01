@@ -12,19 +12,21 @@ import torch
 from torch import Tensor, nn
 from torch.utils.data import DataLoader
 
+from placecell_research.config.acceleration import validate_acceleration
 from placecell_research.config.schema import (
     PhaseConfig,
     SpatialModelConfig,
     SpatialTrainingConfig,
 )
-from placecell_research.objectives import compute_total_loss
 from placecell_research.objectives.registry import BuiltObjectives, MetricValue
 from placecell_research.spatial_model.protocol import PlaceModel
 from placecell_research.tracking.progress import ProgressUpdate
 from placecell_research.utils.metrics import materialize_metric_values
 
-from .checkpointing import load_checkpoint, save_checkpoint
-from .optimizer import build_optimizer, clip_gradients, clip_gradients_by_component
+from .checkpointing import link_checkpoint, load_checkpoint, save_checkpoint
+from .cuda_graph import CudaGraph
+from .gradients import GradientStep
+from .optimizer import build_optimizer
 from .scheduling import build_scheduler
 from .selection import CheckpointSelector
 
@@ -230,8 +232,10 @@ def train_model(
     evaluate_fn: Callable[[PlaceModel, nn.ModuleDict, list, DataLoader | None], dict[str, float]]
     | None = None,
 ) -> TrainLoopResult:
-    apply_tf32_policy(loop_config.training.allow_tf32)
     device = loop_config.device
+    training = loop_config.training
+    validate_acceleration(model_config, training, device.type)
+    apply_tf32_policy(training.allow_tf32)
     if hasattr(model, "set_auxiliary_heads"):
         model.set_auxiliary_heads(built_objectives.auxiliary_heads)
     model = model.to(device)
@@ -276,6 +280,15 @@ def train_model(
                 validation_candidate if validation_candidate.exists() else None
             )
 
+    gradient_step = GradientStep(
+        model,
+        built_objectives,
+        model_config,
+        training,
+        optimizer,
+        [p for group in parameter_groups.values() for p in group],
+    )
+    graph = CudaGraph(gradient_step) if training.acceleration.startswith("cuda_") else None
     steps_per_batch = _optimizer_steps_per_batch(
         loop_config.training,
         loop_config.sequence_length,
@@ -311,11 +324,11 @@ def train_model(
         predictor_active = _predictor_side_is_active(set(active_phase.train))
         if hasattr(model, "set_trainable"):
             model.set_trainable(set(active_phase.train))
-        active_head_namespaces = {
+        active_head_namespaces = tuple(
             namespace
             for namespace in getattr(model, "representation_heads", {})
             if namespace in active_phase.train
-        }
+        )
         epoch_metric_sums: dict[str, Tensor] = {}
         epoch_metric_counts: dict[str, int] = {}
         for batch in train_loader:
@@ -331,71 +344,28 @@ def train_model(
                 )
                 if hasattr(model, "set_trainable"):
                     model.set_trainable(step_selectors)
-                optimizer.zero_grad(set_to_none=True)
-                batch_on_device = _to_device(batch_chunk, device)
-                if loop_config.training.bptt_window > 0:
-                    forward_chunk = getattr(model, "forward_chunk", None)
-                    detach_chunk_state = getattr(model, "detach_chunk_state", None)
-                    if forward_chunk is None or detach_chunk_state is None:
-                        raise TypeError(
-                            "training.bptt_window requires a model with forward_chunk and "
-                            "detach_chunk_state."
-                        )
-                    bundle, next_chunk_state = forward_chunk(batch_on_device, chunk_state)
-                else:
-                    bundle = model.forward_sequence(batch_on_device)
+                replay = graph is not None and graph.accepts(batch_chunk)
+                if replay:
+                    metrics = graph.replay(batch_chunk)
                     next_chunk_state = None
-                total_loss, metrics = compute_total_loss(
-                    built_objectives.objectives,
-                    bundle,
-                    batch_on_device,
-                    model_config,
-                )
-                total_loss.backward()
-                clip_all_parameters = [
-                    parameter
-                    for group in parameter_groups.values()
-                    for parameter in group
-                    if parameter.requires_grad
-                ]
-                clip_isolated_parameters = [
-                    parameter
-                    for namespace in active_head_namespaces
-                    for parameter in model.representation_heads[namespace].parameters()
-                    if parameter.requires_grad
-                ]
-                clip_diagnostics: dict[str, float] = {}
-                if loop_config.training.gradient_clip_mode == "component":
-                    causal_groups = model.clip_parameter_groups()
-                    grad_norm, clip_diagnostics = clip_gradients_by_component(
-                        clip_all_parameters,
-                        clip_isolated_parameters,
-                        {
-                            name: [p for p in group if p.requires_grad]
-                            for name, group in causal_groups.items()
-                        },
-                        loop_config.training.gradient_clip_norm,
-                    )
                 else:
-                    grad_norm = clip_gradients(
-                        clip_all_parameters,
-                        clip_isolated_parameters,
-                        loop_config.training.gradient_clip_norm,
+                    batch_on_device = _to_device(batch_chunk, device)
+                    metrics, next_chunk_state = gradient_step(
+                        batch_on_device, chunk_state, active_head_namespaces
                     )
+                if graph is not None:
+                    metrics["train/cuda_graph"] = float(replay)
+                if graph is not None or training.acceleration == "mps_mixed":
+                    stats = torch.stack((metrics["loss/total"], metrics["train/grad_norm"]))
+                    if not torch.isfinite(stats).all():
+                        raise FloatingPointError("Non-finite training loss or gradient norm.")
                 optimizer.step()
                 post_optimizer_step = getattr(model, "post_optimizer_step", None)
                 if post_optimizer_step is not None:
                     post_optimizer_step()
                 model.update_teacher(step_count)
                 if next_chunk_state is not None:
-                    chunk_state = detach_chunk_state(next_chunk_state)
-                metrics["train/grad_norm"] = (
-                    grad_norm.detach().reshape(())
-                    if isinstance(grad_norm, Tensor)
-                    else float(grad_norm)
-                )
-                for diagnostic_name, diagnostic_value in clip_diagnostics.items():
-                    metrics[f"train/clip_{diagnostic_name}"] = diagnostic_value
+                    chunk_state = model.detach_chunk_state(next_chunk_state)
                 metrics["train/lr"] = float(optimizer.param_groups[0]["lr"])
                 metrics["train/predictor_active"] = float(predictor_active)
                 metrics["train/predictor_update"] = float(predictor_update)
@@ -447,6 +417,8 @@ def train_model(
             checkpoint_epoch: int = epoch,
             checkpoint_step: int = step_count,
             checkpoint_metrics: dict[str, float] = final_metrics,
+            *,
+            include_optimizer_state: bool = False,
         ) -> None:
             checkpoint_loop_state: dict[str, object] = {
                 "best_primary": selector.best_primary,
@@ -464,25 +436,33 @@ def train_model(
                 checkpoint_metrics,
                 build_context=loop_config.build_context,
                 loop_state=checkpoint_loop_state,
-                data_loader_state=_data_loader_state_dict(train_loader),
+                data_loader_state=(
+                    _data_loader_state_dict(train_loader) if include_optimizer_state else None
+                ),
+                include_optimizer_state=include_optimizer_state,
             )
 
+        weights_only_paths: list[Path] = []
         if decisions["save_best_primary"]:
             best_primary_path = loop_config.checkpoint_dir / "weights_best_primary.pt"
-            save_training_checkpoint(best_primary_path)
+            weights_only_paths.append(best_primary_path)
         if decisions["save_best_validation_loss"]:
             best_validation_loss_path = (
                 loop_config.checkpoint_dir / "weights_best_validation_loss.pt"
             )
-            save_training_checkpoint(best_validation_loss_path)
-        if decisions["save_last"]:
-            last_path = loop_config.checkpoint_dir / "weights_last.pt"
-            save_training_checkpoint(last_path)
+            weights_only_paths.append(best_validation_loss_path)
         checkpoint_every = loop_config.training.checkpoint_every_n_epochs
         if checkpoint_every > 0 and (epoch + 1) % checkpoint_every == 0:
-            save_training_checkpoint(
+            weights_only_paths.append(
                 loop_config.checkpoint_dir / f"weights_epoch_{epoch + 1:03d}.pt"
             )
+        if weights_only_paths:
+            save_training_checkpoint(weights_only_paths[0])
+            for duplicate_path in weights_only_paths[1:]:
+                link_checkpoint(weights_only_paths[0], duplicate_path)
+        if decisions["save_last"]:
+            last_path = loop_config.checkpoint_dir / "weights_last.pt"
+            save_training_checkpoint(last_path, include_optimizer_state=True)
         if loop_config.epoch_metrics_callback is not None:
             loop_config.epoch_metrics_callback(final_metrics, step_count)
     return TrainLoopResult(

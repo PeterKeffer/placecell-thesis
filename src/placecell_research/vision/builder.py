@@ -231,14 +231,16 @@ class FrameDataset(Dataset[torch.Tensor]):
         self._map_episode_reads(lambda read: self._fill_one_episode(storage, *read), episode_reads)
 
     def _cache_frames_in_memory(self, first_frame: np.ndarray) -> None:
-        cached_frames = np.empty((len(self.frame_index), *first_frame.shape), dtype=np.uint8)
-        self._fill_cache_storage(cached_frames, first_frame)
-        cached_tensor = torch.from_numpy(cached_frames)
+        cached_tensor = torch.empty(
+            (len(self.frame_index), *first_frame.shape),
+            dtype=torch.uint8,
+        )
         try:
             cached_tensor = cached_tensor.share_memory_()
             self.frame_cache_uses_shared_memory = True
         except RuntimeError:
             self.frame_cache_uses_shared_memory = False
+        self._fill_cache_storage(cached_tensor.numpy(), first_frame)
         self.cached_frames = cached_tensor
         self.frame_cache_backend = "memory"
 

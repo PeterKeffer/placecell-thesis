@@ -278,6 +278,18 @@ def world_overlay_from_wall_grid(
     return WorldOverlay(env_id=str(env_id), segments=tuple(segments), y_down=True)
 
 
+def heading_on_map(
+    heading: np.ndarray | float | None, env_id: str | None
+) -> np.ndarray | float | None:
+    """Heading as an angle in the plotted (x, y) plane.
+
+    A MiniWorld agent faces (cos h, -sin h) on the map because the plotted y is the world z axis.
+    """
+    if heading is None or not str(env_id or "").startswith("MiniWorld-"):
+        return heading
+    return -heading
+
+
 def overlay_bounds(
     world_overlay: WorldOverlay, padding_fraction: float = 0.04
 ) -> tuple[tuple[float, float], tuple[float, float]]:

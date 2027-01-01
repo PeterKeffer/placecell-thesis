@@ -25,6 +25,7 @@ from ..analysis.world_overlay import (
     apply_plot_bounds,
     draw_landmarks_on_axis,
     draw_world_segments_on_axis,
+    heading_on_map,
     resolve_world_overlay,
 )
 from ..collection.previews import draw_goal_markers, overlay_heading_indicator
@@ -117,7 +118,7 @@ def _render_trajectory_axis(
         clipped_positions[-1, 0], clipped_positions[-1, 1], color="#d62728", s=42, label="current"
     )
     if headings is not None and upto_index < len(headings):
-        heading_value = float(headings[upto_index])
+        heading_value = heading_on_map(float(headings[upto_index]), env_id)
         span = np.ptp(positions_xy, axis=0)
         arrow_length = max(float(np.max(span)) * 0.06, 0.2)
         axis.arrow(

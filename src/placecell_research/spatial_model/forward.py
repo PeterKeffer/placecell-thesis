@@ -558,6 +558,7 @@ def _encode_sequence_stateful(
     )
     teacher_outputs = None
     next_teacher_state = None
+    needed: frozenset[str] | None = getattr(model, "_training_required_representations", None)
     if model.teacher_controller is not None and model.teacher_controller.enabled:
         teacher_full_outputs, next_teacher_state = model.teacher_controller.encode_stateful(
             teacher_input,
@@ -569,30 +570,48 @@ def _encode_sequence_stateful(
         if teacher_full_outputs is not None:
             teacher_outputs = ModuleOutputs(
                 place_codes=teacher_full_outputs.place_codes,
-                pre_sparsifier=teacher_full_outputs.pre_sparsifier,
-                backbone_output=teacher_full_outputs.backbone_output,
-                state_readout=teacher_full_outputs.state_readout,
+                pre_sparsifier=(
+                    teacher_full_outputs.pre_sparsifier
+                    if needed is None or "teacher.pre_sparsifier" in needed
+                    else None
+                ),
+                backbone_output=(
+                    teacher_full_outputs.backbone_output
+                    if needed is None or "teacher.backbone_output" in needed
+                    else None
+                ),
+                state_readout=(
+                    teacher_full_outputs.state_readout
+                    if needed is None or "teacher.state_readout" in needed
+                    else None
+                ),
                 auxiliary={
                     name: value
                     for name, value in teacher_full_outputs.auxiliary.items()
                     if name.startswith("adaptive_state_")
                 },
             )
+            del teacher_full_outputs
     if teacher_outputs is None:
         encoder_pre_sparsifier = encoder_outputs.pre_sparsifier
         teacher_outputs = ModuleOutputs(
             place_codes=encoder_outputs.place_codes.detach(),
             pre_sparsifier=(
-                None if encoder_pre_sparsifier is None else encoder_pre_sparsifier.detach()
+                None
+                if encoder_pre_sparsifier is None
+                or (needed is not None and "teacher.pre_sparsifier" not in needed)
+                else encoder_pre_sparsifier.detach()
             ),
             backbone_output=(
                 None
                 if encoder_outputs.backbone_output is None
+                or (needed is not None and "teacher.backbone_output" not in needed)
                 else encoder_outputs.backbone_output.detach()
             ),
             state_readout=(
                 None
                 if encoder_outputs.state_readout is None
+                or (needed is not None and "teacher.state_readout" not in needed)
                 else encoder_outputs.state_readout.detach()
             ),
         )

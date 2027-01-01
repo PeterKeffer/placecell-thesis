@@ -5,26 +5,30 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+import numba
 import numpy as np
+from scipy.sparse import csr_matrix
 
 from ..numerics.place_cell_quality import benjamini_hochberg
 from ..numerics.rate_map_kernels import (
     compute_spatial_bin_assignments,
+    every_step_valid,
+    scatter_add_clipped_over_units,
     scatter_add_over_units,
 )
 from ..numerics.work_blocks import run_over_index_blocks
 from .base import AnalysisInput, AnalysisResult
 from .helpers import write_csv
-from .shift_nulls import circular_shift_step_layout, draw_circular_shift_offsets
+from .shift_nulls import draw_circular_shift_offsets
 from .world_overlay import overlay_bounds, resolve_world_overlay
 
 _EPS = 1e-9
 _NUM_QUADRANTS = 4
 _TWO_PI = 2.0 * np.pi
 _ACTIVITY_THRESHOLD = 1e-4
-_NULL_CHUNK_NONZERO_BUDGET = 8_000_000
 _NULL_MIN_SHIFT_FRACTION = 0.05
 _NULL_RNG_SEED = 0
+_NULL_SPARSE_DENSITY_DENOMINATOR = 16
 
 
 @dataclass(slots=True)
@@ -73,15 +77,11 @@ def _prepare_directional_statistics(
     codes = representation.reshape(-1, num_units)
     positions = position_xy.reshape(-1, 2)
     headings = heading.reshape(-1)
-    if valid_mask is not None:
+    if not every_step_valid(valid_mask):
         keep = valid_mask.reshape(-1).astype(bool, copy=False)
         codes, positions, headings = codes[keep], positions[keep], headings[keep]
     if codes.shape[0] == 0:
         return None
-
-    negative_fraction = float((codes < 0).mean())
-    rates = np.clip(codes, 0.0, None)
-    fire_rate = (np.abs(codes) > _ACTIVITY_THRESHOLD).mean(axis=0)
 
     bin_index, _, _, _ = compute_spatial_bin_assignments(
         positions,
@@ -99,8 +99,17 @@ def _prepare_directional_statistics(
         .reshape(num_spatial_bins, _NUM_QUADRANTS)
     )
     occupancy_bin = occupancy_bq.sum(axis=1)
-    activity = scatter_add_over_units(combined, rates, num_spatial_bins * _NUM_QUADRANTS)
+    activity, active_counts, negative_counts = scatter_add_clipped_over_units(
+        combined,
+        codes,
+        num_spatial_bins * _NUM_QUADRANTS,
+        active_threshold=_ACTIVITY_THRESHOLD,
+    )
     activity = activity.reshape(num_spatial_bins, _NUM_QUADRANTS, num_units)
+    fire_rate = active_counts / float(codes.shape[0])
+    total_negative = int(negative_counts.sum())
+    negative_fraction = float(total_negative / codes.size)
+    rates = codes if total_negative == 0 else np.clip(codes, 0.0, None)
 
     safe_occupancy_bin = np.where(occupancy_bin > 0, occupancy_bin, np.nan)[:, None]
     with np.errstate(invalid="ignore", divide="ignore"):
@@ -279,38 +288,49 @@ def _occupied_bin_layout(
     )
 
 
-@dataclass(slots=True)
-class _NonzeroRates:
-    """Nonzero clipped rates of one unit chunk."""
+@numba.njit(nogil=True)
+def _add_shifted_dense_directionality(
+    rates: np.ndarray,
+    combined_of_step: np.ndarray,
+    episode_starts: np.ndarray,
+    episode_lengths: np.ndarray,
+    offsets: np.ndarray,
+    activity_sums: np.ndarray,
+) -> None:
+    """Accumulate shifted per-(occupied bin, quadrant, unit) rates for a dense array."""
+    num_units = rates.shape[1]
+    for episode in range(episode_lengths.size):
+        start = episode_starts[episode]
+        length = episode_lengths[episode]
+        offset = offsets[episode]
+        for step in range(length):
+            shifted_group = combined_of_step[start + (step + offset) % length]
+            src = start + step
+            for unit in range(num_units):
+                activity_sums[shifted_group, unit] += rates[src, unit]
 
-    sample_index: np.ndarray
-    unit_offset: np.ndarray
-    value: np.ndarray
 
-
-def _nonzero_rates(statistics: _DirectionalStatistics, unit_slice: slice) -> _NonzeroRates:
-    chunk = statistics.rates[:, unit_slice]
-    sample_index, unit_offset = np.nonzero(chunk)
-    return _NonzeroRates(
-        sample_index=sample_index,
-        unit_offset=unit_offset,
-        value=chunk[sample_index, unit_offset].astype(np.float64, copy=False),
-    )
-
-
-def _shifted_activity_sums(
-    nonzero_rates: _NonzeroRates,
-    layout: _OccupiedBinLayout,
-    destination_step: np.ndarray,
-    num_units: int,
-) -> np.ndarray:
-    """Per-(occupied bin, quadrant, unit) summed rates after one circular shift."""
-    groups = layout.combined_of_step[destination_step[nonzero_rates.sample_index]]
-    return np.bincount(
-        groups * num_units + nonzero_rates.unit_offset,
-        weights=nonzero_rates.value,
-        minlength=layout.num_groups * num_units,
-    ).reshape(-1, _NUM_QUADRANTS, num_units)
+@numba.njit(nogil=True)
+def _add_shifted_sparse_directionality(
+    values: np.ndarray,
+    units: np.ndarray,
+    step_bounds: np.ndarray,
+    combined_of_step: np.ndarray,
+    episode_starts: np.ndarray,
+    episode_lengths: np.ndarray,
+    offsets: np.ndarray,
+    activity_sums: np.ndarray,
+) -> None:
+    """Accumulate shifted per-(occupied bin, quadrant, unit) rates for a CSR sparse array."""
+    for episode in range(episode_lengths.size):
+        start = episode_starts[episode]
+        length = episode_lengths[episode]
+        offset = offsets[episode]
+        for step in range(length):
+            shifted_group = combined_of_step[start + (step + offset) % length]
+            src = start + step
+            for entry in range(step_bounds[src], step_bounds[src + 1]):
+                activity_sums[shifted_group, units[entry]] += values[entry]
 
 
 def _null_modulation_matrix(
@@ -323,61 +343,90 @@ def _null_modulation_matrix(
     min_fire_rate: float,
 ) -> np.ndarray:
     """[num_shuffles, num_units] R under episode-preserving circular shifts of the activity."""
+    total_units = statistics.rates.shape[1]
+    null_matrix = np.full((num_shuffles, total_units), np.nan, dtype=np.float32)
+    if num_shuffles <= 0 or total_units == 0:
+        return null_matrix
+
     layout = _occupied_bin_layout(statistics, gates)
-    step_episode, episode_start, episode_length, step_within_episode = circular_shift_step_layout(
-        statistics.episode_lengths, np.arange(statistics.bin_index.size)
+    if layout.num_groups == 0:
+        return null_matrix
+
+    episode_lengths = np.asarray(statistics.episode_lengths, dtype=np.int64)
+    episode_starts = np.concatenate(([0], np.cumsum(episode_lengths)[:-1])).astype(
+        np.int64, copy=False
     )
+    combined_of_step = np.ascontiguousarray(layout.combined_of_step, dtype=np.int64)
+
     rng = np.random.default_rng(_NULL_RNG_SEED)
     shuffle_offsets = [
-        draw_circular_shift_offsets(statistics.episode_lengths, rng, _NULL_MIN_SHIFT_FRACTION)
+        draw_circular_shift_offsets(episode_lengths, rng, _NULL_MIN_SHIFT_FRACTION)
         for _ in range(num_shuffles)
     ]
 
-    total_units = statistics.rates.shape[1]
-    nonzeros_per_unit = max(1, int(np.count_nonzero(statistics.rates)) // total_units)
-    chunk_width = int(np.clip(_NULL_CHUNK_NONZERO_BUDGET // nonzeros_per_unit, 1, total_units))
+    rates = statistics.rates
+    use_sparse = np.count_nonzero(rates) * _NULL_SPARSE_DENSITY_DENOMINATOR <= rates.size
+    if use_sparse:
+        sparse_rates = csr_matrix(rates)
+        sparse_values = np.ascontiguousarray(sparse_rates.data)
+        sparse_units = np.ascontiguousarray(sparse_rates.indices, dtype=np.int32)
+        sparse_bounds = np.ascontiguousarray(sparse_rates.indptr, dtype=np.int64)
+        dense_rates = np.empty((0, 0), dtype=rates.dtype)
+    else:
+        dense_rates = np.ascontiguousarray(rates)
+        sparse_values = np.empty(0, dtype=rates.dtype)
+        sparse_units = np.empty(0, dtype=np.int32)
+        sparse_bounds = np.empty(0, dtype=np.int64)
 
-    null_matrix = np.full((num_shuffles, total_units), np.nan, dtype=np.float32)
-    chunk_starts = list(range(0, total_units, chunk_width))
+    def score_shuffles(shuffle_indices: range) -> None:
+        activity_sums = np.empty((layout.num_groups, total_units), dtype=np.float64)
+        for shuffle_index in shuffle_indices:
+            activity_sums.fill(0.0)
+            offsets = shuffle_offsets[shuffle_index]
+            if use_sparse:
+                _add_shifted_sparse_directionality(
+                    sparse_values,
+                    sparse_units,
+                    sparse_bounds,
+                    combined_of_step,
+                    episode_starts,
+                    episode_lengths,
+                    offsets,
+                    activity_sums,
+                )
+            else:
+                _add_shifted_dense_directionality(
+                    dense_rates,
+                    combined_of_step,
+                    episode_starts,
+                    episode_lengths,
+                    offsets,
+                    activity_sums,
+                )
+            activity = activity_sums.reshape(-1, _NUM_QUADRANTS, total_units)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                marginal = activity.sum(axis=1) / layout.occupancy_bin[:, None]
+                mean_per_quadrant = activity[layout.selection_rank] / gates.occupancy_bq[:, :, None]
+            field_mask, peak = _field_mask_and_peak(
+                marginal, layout.selection_rank, field_threshold_fraction
+            )
+            null_matrix[shuffle_index] = _modulation_r_from_field_gates(
+                _FieldGates(
+                    bin_selection=gates.bin_selection,
+                    field_mask=field_mask,
+                    sampled_quadrant=gates.sampled_quadrant,
+                    unsampled_quadrant=gates.unsampled_quadrant,
+                    occupancy_bq=gates.occupancy_bq,
+                    occupancy_bin=gates.occupancy_bin,
+                    peak=peak,
+                    fire_rate=gates.fire_rate,
+                ),
+                mean_per_quadrant,
+                min_field_bins=min_field_bins,
+                min_fire_rate=min_fire_rate,
+            )
 
-    def score_unit_chunks(chunk_indices: range) -> None:
-        for chunk_index in chunk_indices:
-            start = chunk_starts[chunk_index]
-            unit_slice = slice(start, min(start + chunk_width, total_units))
-            chunk_units = unit_slice.stop - unit_slice.start
-            nonzero = _nonzero_rates(statistics, unit_slice)
-            chunk_fire_rate = gates.fire_rate[unit_slice]
-            for shuffle_index in range(num_shuffles):
-                offsets = shuffle_offsets[shuffle_index]
-                destination_step = episode_start + (
-                    (step_within_episode + offsets[step_episode]) % episode_length
-                )
-                activity = _shifted_activity_sums(nonzero, layout, destination_step, chunk_units)
-                with np.errstate(invalid="ignore", divide="ignore"):
-                    marginal = activity.sum(axis=1) / layout.occupancy_bin[:, None]
-                    mean_per_quadrant = (
-                        activity[layout.selection_rank] / gates.occupancy_bq[:, :, None]
-                    )
-                field_mask, peak = _field_mask_and_peak(
-                    marginal, layout.selection_rank, field_threshold_fraction
-                )
-                null_matrix[shuffle_index, unit_slice] = _modulation_r_from_field_gates(
-                    _FieldGates(
-                        bin_selection=gates.bin_selection,
-                        field_mask=field_mask,
-                        sampled_quadrant=gates.sampled_quadrant,
-                        unsampled_quadrant=gates.unsampled_quadrant,
-                        occupancy_bq=gates.occupancy_bq,
-                        occupancy_bin=gates.occupancy_bin,
-                        peak=peak,
-                        fire_rate=chunk_fire_rate,
-                    ),
-                    mean_per_quadrant,
-                    min_field_bins=min_field_bins,
-                    min_fire_rate=min_fire_rate,
-                )
-
-    run_over_index_blocks(len(chunk_starts), score_unit_chunks)
+    run_over_index_blocks(num_shuffles, score_shuffles, uses_blas=False)
     return null_matrix
 
 

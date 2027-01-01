@@ -25,7 +25,11 @@ from placecell_research.evaluation.decode import (
     fit_ridge_position_decoder,
     score_ridge_position_decoder,
 )
-from placecell_research.evaluation.inference import collect_representations, load_model_checkpoint
+from placecell_research.evaluation.inference import (
+    InputBatchCache,
+    collect_representations,
+    load_model_checkpoint,
+)
 from placecell_research.evaluation.matched_decode import matched_decode_metrics
 from placecell_research.evaluation.online import evaluate_representations
 from placecell_research.evaluation.representation_store import (
@@ -357,138 +361,152 @@ def run(config_path: Path, overrides: list[str]) -> dict[str, object]:
             evaluation_split_names, key=lambda name: {"train": 0, "validation": 1}.get(name, 2)
         )
         for split_name in ordered_split_names:
-            request = None
-            if representation_set_directory is not None:
-                episode_ids = load_split_indices(split_artifact.path, split_name)
-                if config.evaluation.max_eval_episodes > 0:
-                    episode_ids = episode_ids[: config.evaluation.max_eval_episodes]
-                request = RepresentationRequest(
-                    place_model_artifact_id=model_id,
-                    dataset_artifact_id=dataset_id,
-                    dataset_artifact_type=dataset_type,
-                    split_artifact_id=split_id,
-                    checkpoint_selection=config.policies.checkpoint_selection,
-                    device=stored_inference["device"],
-                    batch_size=stored_inference["batch_size"],
-                    allow_tf32=config.spatial_model.training.allow_tf32,
-                    torch_version=str(torch.__version__),
-                    episode_ids=episode_ids,
-                )
-            representations, metadata = resolve_representations(
-                artifact_directory=representation_set_directory,
-                request=request,
-                split_name=split_name,
-                source_names=source_names,
-                collect=partial(
-                    collect_representations,
-                    model,
-                    dataset_artifact.path,
-                    split_artifact.path,
-                    split_name,
-                    source_names,
-                    device,
-                    batch_size=batch_size,
-                    max_episodes=int(config.evaluation.max_eval_episodes),
-                    progress_callback=progress_reporter,
-                ),
-            )
-            spatial_information_scores: dict[str, np.ndarray] | None = None
-            rate_map_results: dict[str, RateMapComputation] | None = None
-            if config.evaluation.compute_spatial_info:
-                spatial_information_scores = {}
-                rate_map_results = {}
-                spatial_progress = ProgressTracker(
-                    progress_reporter,
-                    total=len(representations),
-                    unit_name="sources",
-                )
-                spatial_progress.emit(detail=f"compute spatial information ({split_name})")
-                for source_name, source_values in representations.items():
-                    rate_map_result = compute_rate_maps(
-                        source_values,
-                        metadata["position_xy"],
-                        metadata.get("valid_steps"),
-                        num_bins_x=int(config.analysis.num_bins_x),
-                        num_bins_y=int(config.analysis.num_bins_y),
-                        smoothing_sigma=float(config.analysis.smoothing_sigma),
-                        min_occupancy=float(config.analysis.min_occupancy),
+            input_batch_cache = InputBatchCache()
+            split_metrics: dict[str, float] = {}
+            for source_name in source_names:
+                request = None
+                if representation_set_directory is not None:
+                    episode_ids = load_split_indices(split_artifact.path, split_name)
+                    if config.evaluation.max_eval_episodes > 0:
+                        episode_ids = episode_ids[: config.evaluation.max_eval_episodes]
+                    request = RepresentationRequest(
+                        place_model_artifact_id=model_id,
+                        dataset_artifact_id=dataset_id,
+                        dataset_artifact_type=dataset_type,
+                        split_artifact_id=split_id,
+                        checkpoint_selection=config.policies.checkpoint_selection,
+                        device=stored_inference["device"],
+                        batch_size=stored_inference["batch_size"],
+                        allow_tf32=config.spatial_model.training.allow_tf32,
+                        torch_version=str(torch.__version__),
+                        episode_ids=episode_ids,
                     )
-                    rate_map_results[source_name] = rate_map_result
-                    spatial_information_scores[source_name] = np.asarray(
-                        skaggs_spatial_information(
-                            rate_map_result.rate_maps,
-                            rate_map_result.occupancy,
-                        ),
-                        dtype=np.float32,
+                representations, metadata = resolve_representations(
+                    artifact_directory=representation_set_directory,
+                    request=request,
+                    split_name=split_name,
+                    source_names=[source_name],
+                    collect=partial(
+                        collect_representations,
+                        model,
+                        dataset_artifact.path,
+                        split_artifact.path,
+                        split_name,
+                        [source_name],
+                        device,
+                        batch_size=batch_size,
+                        max_episodes=int(config.evaluation.max_eval_episodes),
+                        progress_callback=progress_reporter,
+                        input_batch_cache=input_batch_cache,
+                    ),
+                )
+                spatial_information_scores: dict[str, np.ndarray] | None = None
+                rate_map_results: dict[str, RateMapComputation] | None = None
+                if config.evaluation.compute_spatial_info:
+                    spatial_information_scores = {}
+                    rate_map_results = {}
+                    spatial_progress = ProgressTracker(
+                        progress_reporter,
+                        total=len(representations),
+                        unit_name="sources",
                     )
-                    spatial_progress.advance(detail=f"spatial info {split_name}:{source_name}")
-                del source_values, rate_map_result
-            evaluation_results = evaluate_representations(
-                representations,
-                metadata["position_xy"],
-                valid_mask=metadata.get("valid_steps"),
-                kinematics=metadata.get("kinematics"),
-                heading=metadata.get("heading"),
-                train_fraction=float(config.evaluation.decode_train_fraction),
-                ridge_alpha=float(config.evaluation.decode_ridge_alpha),
-                include_shuffle=bool(config.evaluation.decode_include_shuffle),
-                spatial_information_scores=spatial_information_scores,
-                rate_map_results=rate_map_results,
-                spatial_information_top_k=int(config.evaluation.spatial_info_top_k),
-                rate_map_num_bins_x=int(config.analysis.num_bins_x),
-                rate_map_num_bins_y=int(config.analysis.num_bins_y),
-                rate_map_smoothing_sigma=float(config.analysis.smoothing_sigma),
-                rate_map_min_occupancy=float(config.analysis.min_occupancy),
-                compute_gridness=bool(config.evaluation.compute_gridness),
-                nonlinear_decode_enabled=bool(config.evaluation.nonlinear_decode_enabled),
-                nonlinear_decode_hidden_sizes=tuple(
-                    int(hidden_size)
-                    for hidden_size in config.evaluation.nonlinear_decode_hidden_sizes
-                ),
-                nonlinear_decode_max_epochs=int(config.evaluation.nonlinear_decode_max_epochs),
-                nonlinear_decode_batch_size=int(config.evaluation.nonlinear_decode_batch_size),
-                nonlinear_decode_max_train_samples=int(
-                    config.evaluation.nonlinear_decode_max_train_samples
-                ),
-                nonlinear_decode_max_validation_samples=int(
-                    config.evaluation.nonlinear_decode_max_validation_samples
-                ),
-                nonlinear_decode_random_seed=int(config.evaluation.nonlinear_decode_random_seed),
-                place_cell_gate_thresholds=resolve_place_cell_gate_thresholds(config.analysis),
-                place_metric_settings=resolve_place_metric_settings(config.analysis),
-            )
-            split_metrics = {
-                metric_name: float(metric_value)
-                for result in evaluation_results
-                for metric_name, metric_value in result.to_metrics().items()
-            }
-            split_metrics.update(
-                _transfer_decoder_metrics(
+                    spatial_progress.emit(detail=f"compute spatial information ({split_name})")
+                    for rep_source_name, source_values in representations.items():
+                        rate_map_result = compute_rate_maps(
+                            source_values,
+                            metadata["position_xy"],
+                            metadata.get("valid_steps"),
+                            num_bins_x=int(config.analysis.num_bins_x),
+                            num_bins_y=int(config.analysis.num_bins_y),
+                            smoothing_sigma=float(config.analysis.smoothing_sigma),
+                            min_occupancy=float(config.analysis.min_occupancy),
+                        )
+                        rate_map_results[rep_source_name] = rate_map_result
+                        spatial_information_scores[rep_source_name] = np.asarray(
+                            skaggs_spatial_information(
+                                rate_map_result.rate_maps,
+                                rate_map_result.occupancy,
+                            ),
+                            dtype=np.float32,
+                        )
+                        spatial_progress.advance(
+                            detail=f"spatial info {split_name}:{rep_source_name}"
+                        )
+                    del source_values, rate_map_result
+                evaluation_results = evaluate_representations(
                     representations,
                     metadata["position_xy"],
-                    metadata.get("valid_steps"),
-                    transfer_decoders=transfer_decoders,
-                    is_train_split=split_name == "train",
+                    valid_mask=metadata.get("valid_steps"),
+                    kinematics=metadata.get("kinematics"),
+                    heading=metadata.get("heading"),
+                    train_fraction=float(config.evaluation.decode_train_fraction),
                     ridge_alpha=float(config.evaluation.decode_ridge_alpha),
+                    include_shuffle=bool(config.evaluation.decode_include_shuffle),
+                    spatial_information_scores=spatial_information_scores,
+                    rate_map_results=rate_map_results,
+                    spatial_information_top_k=int(config.evaluation.spatial_info_top_k),
+                    rate_map_num_bins_x=int(config.analysis.num_bins_x),
+                    rate_map_num_bins_y=int(config.analysis.num_bins_y),
+                    rate_map_smoothing_sigma=float(config.analysis.smoothing_sigma),
+                    rate_map_min_occupancy=float(config.analysis.min_occupancy),
+                    compute_gridness=bool(config.evaluation.compute_gridness),
+                    nonlinear_decode_enabled=bool(config.evaluation.nonlinear_decode_enabled),
+                    nonlinear_decode_hidden_sizes=tuple(
+                        int(hidden_size)
+                        for hidden_size in config.evaluation.nonlinear_decode_hidden_sizes
+                    ),
+                    nonlinear_decode_max_epochs=int(config.evaluation.nonlinear_decode_max_epochs),
+                    nonlinear_decode_batch_size=int(config.evaluation.nonlinear_decode_batch_size),
+                    nonlinear_decode_max_train_samples=int(
+                        config.evaluation.nonlinear_decode_max_train_samples
+                    ),
+                    nonlinear_decode_max_validation_samples=int(
+                        config.evaluation.nonlinear_decode_max_validation_samples
+                    ),
+                    nonlinear_decode_random_seed=int(
+                        config.evaluation.nonlinear_decode_random_seed
+                    ),
+                    place_cell_gate_thresholds=resolve_place_cell_gate_thresholds(config.analysis),
+                    place_metric_settings=resolve_place_metric_settings(config.analysis),
                 )
-            )
-            if config.evaluation.matched_decode:
                 split_metrics.update(
-                    matched_decode_metrics(
+                    {
+                        metric_name: float(metric_value)
+                        for result in evaluation_results
+                        for metric_name, metric_value in result.to_metrics().items()
+                    }
+                )
+                split_metrics.update(
+                    _transfer_decoder_metrics(
                         representations,
                         metadata["position_xy"],
-                        metadata["valid_steps"],
-                        split_name,
-                        matched_decoders,
+                        metadata.get("valid_steps"),
+                        transfer_decoders=transfer_decoders,
+                        is_train_split=split_name == "train",
+                        ridge_alpha=float(config.evaluation.decode_ridge_alpha),
                     )
                 )
-                if split_name != "train":
-                    for source_name in representations:
-                        for metric in ("decode_rmse", "decode_r2"):
-                            key = f"{source_name}.{metric}"
-                            within_key = f"{source_name}.within_split_{metric}"
-                            split_metrics[within_key] = split_metrics[key]
-                            split_metrics[key] = split_metrics[f"{source_name}.matched_{metric}"]
+                if config.evaluation.matched_decode:
+                    split_metrics.update(
+                        matched_decode_metrics(
+                            representations,
+                            metadata["position_xy"],
+                            metadata["valid_steps"],
+                            split_name,
+                            matched_decoders,
+                        )
+                    )
+                    if split_name != "train":
+                        for rep_source_name in representations:
+                            for metric in ("decode_rmse", "decode_r2"):
+                                key = f"{rep_source_name}.{metric}"
+                                within_key = f"{rep_source_name}.within_split_{metric}"
+                                split_metrics[within_key] = split_metrics[key]
+                                split_metrics[key] = split_metrics[
+                                    f"{rep_source_name}.matched_{metric}"
+                                ]
+                del representations, metadata, rate_map_results, spatial_information_scores
+            input_batch_cache.clear()
             flattened_metrics.update(
                 _split_scoped_metrics(
                     split_metrics,
@@ -496,7 +514,6 @@ def run(config_path: Path, overrides: list[str]) -> dict[str, object]:
                     primary_split_name=primary_split_name,
                 )
             )
-            del representations, metadata, rate_map_results, spatial_information_scores
         config_text = json.dumps(raw_config, indent=2, sort_keys=True)
 
         def _write_report(output_dir: Path, artifact_id: str) -> None:

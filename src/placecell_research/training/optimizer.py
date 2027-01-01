@@ -219,6 +219,8 @@ def build_optimizer(
         config.optimizer
     ]
     options = {}
+    if config.acceleration in ("cuda_fused", "cuda_mixed"):
+        options["fused"] = True
     if config.optimizer == "rmsprop":
         options = {
             "alpha": config.rmsprop_alpha,

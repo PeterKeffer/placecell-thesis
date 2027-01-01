@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import shutil
 import warnings
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -463,6 +464,8 @@ def save_checkpoint(
     build_context: dict[str, Any] | None = None,
     loop_state: dict[str, Any] | None = None,
     data_loader_state: dict[str, Any] | None = None,
+    *,
+    include_optimizer_state: bool = True,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = CheckpointState(
@@ -470,21 +473,39 @@ def save_checkpoint(
         step=step,
         metrics=metrics,
         model_state_dict=model.state_dict(),
-        optimizer_state_dict=optimizer.state_dict(),
-        optimizer_parameter_identity=optimizer_parameter_identity(
-            optimizer, model, auxiliary_heads
+        optimizer_state_dict=optimizer.state_dict() if include_optimizer_state else {},
+        optimizer_parameter_identity=(
+            optimizer_parameter_identity(optimizer, model, auxiliary_heads)
+            if include_optimizer_state
+            else None
         ),
         auxiliary_state_dict=auxiliary_heads.state_dict(),
-        scheduler_state_dict=scheduler.state_dict() if scheduler is not None else None,
+        scheduler_state_dict=(
+            scheduler.state_dict() if (include_optimizer_state and scheduler is not None) else None
+        ),
         build_context=build_context,
-        rng_state=capture_rng_state(),
+        rng_state=capture_rng_state() if include_optimizer_state else None,
         loop_state=loop_state,
-        data_loader_state=data_loader_state,
+        data_loader_state=data_loader_state if include_optimizer_state else None,
     )
     temporary_path = path.with_name(f".{path.name}.tmp")
     try:
         torch.save(payload.__dict__, temporary_path)
         os.replace(temporary_path, path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def link_checkpoint(source: Path, destination: Path) -> None:
+    """Atomically publish a saved checkpoint under a second name without storing it twice."""
+    temporary_path = destination.with_name(f".{destination.name}.tmp")
+    temporary_path.unlink(missing_ok=True)
+    try:
+        try:
+            os.link(source, temporary_path)
+        except OSError:
+            shutil.copy2(source, temporary_path)
+        os.replace(temporary_path, destination)
     finally:
         temporary_path.unlink(missing_ok=True)
 

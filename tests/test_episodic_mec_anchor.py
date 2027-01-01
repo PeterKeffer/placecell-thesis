@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 import torch
 
@@ -9,8 +11,12 @@ from placecell_research.spatial_model.episodic_mec_anchor import (
     EpisodicHopfieldMemory,
     build_episodic_grid_memory,
     build_episodic_hd_memory,
+    build_synced_grid_map,
+    build_synced_hd_map,
     rollout_episodic_grid,
     rollout_episodic_hd,
+    rollout_synced_grid,
+    rollout_synced_hd,
 )
 from placecell_research.spatial_model.lie_mec import (
     FreeLieReLU1DOperator,
@@ -22,6 +28,12 @@ from placecell_research.spatial_model.lie_mec_objectives import (
     rotate_2d_velocity_batch,
     within_walk_variance_loss,
 )
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_RUN_DIR = _REPO_ROOT / "runs" / "option_a_1214"
+_HAS_EMERGENT_OPS = (_RUN_DIR / "exp25_lie1d_hd_op.pt").exists() and (
+    _RUN_DIR / "exp24_ops" / "A4_shell5_r52_s45.pt"
+).exists()
 
 
 def test_lie_1d_and_2d_emergence_objectives_backprop_cleanly() -> None:
@@ -115,3 +127,64 @@ def test_episodic_hd_and_grid_zero_gradient_lock_and_causality() -> None:
     assert out_g.shape == (2, 20, 12)
     assert lock_g[0] == 0
     torch.testing.assert_close(out_g.norm(dim=-1), torch.ones(2, 20), atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.skipif(not _HAS_EMERGENT_OPS, reason="Local emergent Lie-ReLU checkpoints absent")
+def test_zero_data_calibration_and_synced_episodic_causality_and_dark_pi() -> None:
+    hd_ck = torch.load(_RUN_DIR / "exp25_lie1d_hd_op.pt", map_location="cpu")
+    op_hd = FreeLieReLU1DOperator(d_hd=32).eval()
+    op_hd.load_state_dict(hd_ck["op"], strict=True)
+    cal_s1 = op_hd.self_calibrate_atlas(n_bins=128, w_dir=hd_ck["W_dir"])
+    assert cal_s1.self_cos > 0.995
+
+    op_g = FreeLieReLU2DOperator(d_grid=24).eval()
+    op_g.load_state_dict(
+        torch.load(_RUN_DIR / "exp24_ops" / "A4_shell5_r52_s45.pt", map_location="cpu"),
+        strict=True,
+    )
+    cal_t2 = op_g.self_calibrate_torus(n_bins=32)
+    assert cal_t2.self_cos > 0.99
+    assert 55.0 <= cal_t2.angle_deg <= 65.0
+
+    # Build synced S^1 and T^2 maps on synthetic walks and verify causality + pure dark PI.
+    torch.manual_seed(3)
+    keys = torch.nn.functional.normalize(torch.randn(3, 32, 16), dim=-1)
+    # Create shared visual landmarks between walks 0, 1, 2 so edges form.
+    keys[1, 4:14] = keys[0, 10:20]
+    keys[2, 8:18] = keys[0, 10:20]
+    omega = torch.randn(3, 32) * 0.08
+    omega[:, 0] = 0.0
+    smap_hd, build_hd = build_synced_hd_map(op_hd, cal_s1, keys, omega, chunk_len=16)
+    assert smap_hd.stats.slots > 0
+    assert build_hd.shape == (3, 32)
+
+    h_a, _, _ = rollout_synced_hd(smap_hd, op_hd, cal_s1, keys, omega)
+    keys_fut = keys.clone()
+    keys_fut[:, 12:] = torch.nn.functional.normalize(torch.randn_like(keys_fut[:, 12:]), dim=-1)
+    h_b, _, _ = rollout_synced_hd(smap_hd, op_hd, cal_s1, keys_fut, omega)
+    torch.testing.assert_close(h_a[:, :12], h_b[:, :12])
+
+    mask_dark = torch.ones(3, 32)
+    mask_dark[:, 12:] = 0.0
+    h_dk_a, _, _ = rollout_synced_hd(smap_hd, op_hd, cal_s1, keys, omega, visible_mask=mask_dark)
+    h_dk_b, _, _ = rollout_synced_hd(
+        smap_hd, op_hd, cal_s1, keys_fut, omega, visible_mask=mask_dark
+    )
+    torch.testing.assert_close(h_dk_a, h_dk_b)
+
+    dx = torch.randn(3, 32) * 0.25
+    dy = torch.randn(3, 32) * 0.25
+    dx[:, 0] = 0.0
+    dy[:, 0] = 0.0
+    smap_g, build_g = build_synced_grid_map(op_g, cal_t2, keys, dx, dy, chunk_len=16)
+    assert smap_g.stats.slots > 0
+    assert build_g.shape == (3, 32, 2)
+
+    z_a, _, _ = rollout_synced_grid(smap_g, op_g, cal_t2, keys, dx, dy)
+    z_b, _, _ = rollout_synced_grid(smap_g, op_g, cal_t2, keys_fut, dx, dy)
+    torch.testing.assert_close(z_a[:, :12], z_b[:, :12])
+    z_dk_a, _, _ = rollout_synced_grid(smap_g, op_g, cal_t2, keys, dx, dy, visible_mask=mask_dark)
+    z_dk_b, _, _ = rollout_synced_grid(
+        smap_g, op_g, cal_t2, keys_fut, dx, dy, visible_mask=mask_dark
+    )
+    torch.testing.assert_close(z_dk_a, z_dk_b)

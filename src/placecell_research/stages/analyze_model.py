@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 from collections.abc import Hashable
@@ -817,6 +818,17 @@ def _analysis_work_item_count_with_coverage_splits(
     return total
 
 
+def _link_or_copy(source_path: Path, destination: Path) -> None:
+    """Hard-link when on the same filesystem to avoid duplicating analysis artifacts."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists() or destination.is_symlink():
+        destination.unlink()
+    try:
+        os.link(source_path, destination)
+    except OSError:
+        shutil.copy2(source_path, destination)
+
+
 def _copy_analysis_outputs(output_dir: Path, results: dict[str, object]) -> None:
     for result_key, result in results.items():
         group_name = _analysis_output_group_name(result_key)
@@ -828,13 +840,11 @@ def _copy_analysis_outputs(output_dir: Path, results: dict[str, object]) -> None
                     figure_key, Path(_grouped_output_file_name(source_path))
                 )
                 destination = figures_dir / relative_destination
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source_path, destination)
+                _link_or_copy(source_path, destination)
         for source_path in getattr(result, "tables", {}).values():
             if source_path.exists():
                 tables_dir = output_dir / "tables" / group_name
-                tables_dir.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source_path, tables_dir / _grouped_output_file_name(source_path))
+                _link_or_copy(source_path, tables_dir / _grouped_output_file_name(source_path))
 
 
 def _write_partial_analysis_snapshot(

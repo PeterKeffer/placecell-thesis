@@ -118,6 +118,49 @@ def test_training_loop_runs_evaluation_on_first_interval_and_final_epoch(tmp_pat
     assert result.best_primary_path is not None and result.best_primary_path.exists()
 
 
+def test_same_step_weights_are_stored_once_and_later_epochs_do_not_change_them(
+    tmp_path: Path,
+) -> None:
+    loader = DataLoader(_SyntheticSequenceDataset(), batch_size=2, collate_fn=_collate)
+    config, model, built_objectives = _make_model_and_objectives(len(loader))
+    config.training.epochs = 3
+    config.training.checkpoint_every_n_epochs = 1
+    validation_scores = iter([2.0, 1.0, 3.0])
+
+    def _evaluate_fn(*_args) -> dict[str, float]:
+        score = next(validation_scores)
+        return {"validation.total_loss": score, "validation.xy_decode_rmse": score}
+
+    train_model(
+        model=model,
+        built_objectives=built_objectives,
+        model_config=config,
+        train_loader=loader,
+        validation_loader=loader,
+        loop_config=TrainLoopConfig(
+            training=config.training,
+            checkpoint_dir=tmp_path,
+            device=torch.device("cpu"),
+            eval_every_n_epochs=1,
+        ),
+        evaluate_fn=_evaluate_fn,
+    )
+
+    def _saved_epoch(name: str) -> int:
+        return torch.load(tmp_path / name, weights_only=False)["epoch"]
+
+    best_path = tmp_path / "weights_best_primary.pt"
+    assert best_path.samefile(tmp_path / "weights_best_validation_loss.pt")
+    assert best_path.samefile(tmp_path / "weights_epoch_002.pt")
+    assert best_path.stat().st_nlink == 3
+    assert _saved_epoch("weights_epoch_001.pt") == 0
+    assert _saved_epoch("weights_best_primary.pt") == 1
+    assert _saved_epoch("weights_epoch_003.pt") == 2
+    last_checkpoint = torch.load(tmp_path / "weights_last.pt", weights_only=False)
+    assert last_checkpoint["epoch"] == 2
+    assert last_checkpoint["optimizer_state_dict"]["state"]
+
+
 def test_place_model_online_evaluator_has_explicit_empty_loader_contract() -> None:
     config = ExperimentConfig()
     model_config, model, built_objectives = _make_model_and_objectives(loader_length=1)

@@ -37,6 +37,8 @@ targets:
       - topology_umap_pooled
       - topology_mds_pooled
       - topology_isomap_pooled
+      - topology_anchormap_steps
+      - topology_anchormap_pooled
       - neighborhood_preservation
       - confounds
       - place_field_detection
@@ -69,6 +71,8 @@ targets:
       - topology_umap_pooled
       - topology_mds_pooled
       - topology_isomap_pooled
+      - topology_anchormap_steps
+      - topology_anchormap_pooled
       - neighborhood_preservation
       - confounds
       - place_field_overlay
@@ -102,6 +106,8 @@ targets:
       - topology_umap_pooled
       - topology_mds_pooled
       - topology_isomap_pooled
+      - topology_anchormap_steps
+      - topology_anchormap_pooled
       - neighborhood_preservation
       - confounds
 comparative:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -133,8 +134,32 @@ def _rate_map_page_path(base_path: Path, *, start_index: int, end_index: int) ->
 
 
 def _render_summary_panel(
+    path: Path, *, clean_path: Path | None = None, **panel: Any
+) -> tuple[Path, Path | None]:
+    """Render the captioned panel and, when asked, its caption-free twin, side by side."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if clean_path is None:
+        _render_summary_panel_variant(path, clean=False, **panel)
+        return path, None
+    clean_path.parent.mkdir(parents=True, exist_ok=True)
+    num_maps = 2 * 3 * len(panel["ranked_indices"])
+    if render_block_count(num_maps) < 2:
+        _render_summary_panel_variant(clean_path, clean=True, **panel)
+        _render_summary_panel_variant(path, clean=False, **panel)
+        return path, clean_path
+    style = {name: value for name, value in plt.rcParams.items() if name != "backend"}
+    clean_render = render_pool().submit(
+        _render_summary_panel_variant, clean_path, clean=True, style=style, **panel
+    )
+    _render_summary_panel_variant(path, clean=False, **panel)
+    clean_render.result()
+    return path, clean_path
+
+
+def _render_summary_panel_variant(
     path: Path,
     *,
+    clean: bool,
     source_name: str,
     split_name: str,
     bounds: tuple[tuple[float, float], tuple[float, float]],
@@ -159,20 +184,18 @@ def _render_summary_panel(
     show_spike_positions: bool,
     title_prefix: str,
     render_dpi: int,
-    clean_path: Path | None = None,
-) -> tuple[Path, Path | None]:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if clean_path is not None:
-        clean_path.parent.mkdir(parents=True, exist_ok=True)
+    style: dict[str, Any] | None = None,
+) -> None:
+    """Draw one variant; style carries the caller's rcParams into a render-pool process."""
+    if style is not None:
+        plt.rcParams.update(style)
     if len(ranked_indices) == 0:
         figure = empty_rate_map_figure(
             f"No units available for {source_name} {title_prefix} ({split_name})"
         )
-        if clean_path is not None:
-            figure.savefig(clean_path, dpi=render_dpi, bbox_inches="tight")
         figure.savefig(path, dpi=render_dpi, bbox_inches="tight")
         plt.close(figure)
-        return path, clean_path
+        return
 
     figure, rate_axes = build_summary_panel_figure(
         source_name=source_name,
@@ -197,17 +220,10 @@ def _render_summary_panel(
         title_prefix=title_prefix,
         show_captions=True,
     )
-    panel_dpi = agg_safe_dpi(figure, render_dpi)
-
-    if clean_path is not None:
-        metric_captions = [axis.get_xlabel() for axis in rate_axes]
+    if clean:
         for axis in rate_axes:
             axis.set_xlabel(POSITION_X_LABEL, fontsize=7.0)
-        figure.savefig(clean_path, dpi=panel_dpi, bbox_inches="tight")
-        for axis, caption in zip(rate_axes, metric_captions, strict=False):
-            axis.set_xlabel(caption, fontsize=8.0, labelpad=2.5)
-
-    if show_spike_positions:
+    elif show_spike_positions:
         for row_index, unit_index in enumerate(ranked_indices):
             spike_positions = spike_positions_by_unit.get(int(unit_index))
             if spike_positions is None or spike_positions.size == 0:
@@ -222,10 +238,20 @@ def _render_summary_panel(
                 alpha=0.7,
                 zorder=6,
             )
-
-    figure.savefig(path, dpi=panel_dpi, bbox_inches="tight")
+    _save_tight_png(figure, path, dpi=agg_safe_dpi(figure, render_dpi))
     plt.close(figure)
-    return path, clean_path
+
+
+def _save_tight_png(figure: plt.Figure, path: Path, *, dpi: int) -> None:
+    """savefig(bbox_inches="tight") without the discarded draw it uses to settle the layout."""
+    figure.set_dpi(dpi)
+    layout_engine = figure.get_layout_engine()
+    layout_engine.execute(figure)
+    figure.set_layout_engine("none")
+    tight_bounds = figure.get_tightbbox(figure.canvas.get_renderer())
+    figure.savefig(
+        path, dpi=dpi, bbox_inches=tight_bounds.padded(plt.rcParams["savefig.pad_inches"])
+    )
 
 
 def _render_rate_map_grid(

@@ -152,7 +152,10 @@ class PredictionAlignmentObjective(ConfiguredObjective):
                     state_after[actual_step],
                 )
             target = bootstrap_target
-        predictor_flat, target_flat = flatten_valid_pairs(predictor, target, mask)
+        if bundle.metadata.get("all_steps_valid", False) and prediction_valid_steps is None:
+            predictor_flat, target_flat = predictor.flatten(0, 1), target.flatten(0, 1)
+        else:
+            predictor_flat, target_flat = flatten_valid_pairs(predictor, target, mask)
         if predictor_flat.numel() == 0:
             loss = predictor.sum() * 0.0
         elif isinstance(bootstrap_config, dict) and bool(bootstrap_config.get("active", False)):

@@ -518,7 +518,7 @@ def test_observed_modulation_r_matches_the_standalone_scorer() -> None:
     ).any(), "fixture must produce assessable units"
 
 
-def test_null_matrix_is_independent_of_the_unit_chunk_width(monkeypatch) -> None:
+def test_null_matrix_sparse_and_dense_paths_match(monkeypatch) -> None:
     statistics, gates = _statistics_and_gates(_build_random_walk_input())
     kwargs = {
         "num_shuffles": 20,
@@ -526,6 +526,12 @@ def test_null_matrix_is_independent_of_the_unit_chunk_width(monkeypatch) -> None
         "min_field_bins": _NULL_KWARGS["min_field_bins"],
         "min_fire_rate": _NULL_KWARGS["min_fire_rate"],
     }
-    whole = _null_modulation_matrix(statistics, gates, **kwargs)
-    monkeypatch.setattr("placecell_research.analysis.directionality._NULL_CHUNK_NONZERO_BUDGET", 1)
-    np.testing.assert_array_equal(_null_modulation_matrix(statistics, gates, **kwargs), whole)
+    monkeypatch.setattr(
+        "placecell_research.analysis.directionality._NULL_SPARSE_DENSITY_DENOMINATOR", 10**9
+    )
+    dense = _null_modulation_matrix(statistics, gates, **kwargs)
+    monkeypatch.setattr(
+        "placecell_research.analysis.directionality._NULL_SPARSE_DENSITY_DENOMINATOR", 1
+    )
+    sparse = _null_modulation_matrix(statistics, gates, **kwargs)
+    np.testing.assert_array_equal(sparse, dense)

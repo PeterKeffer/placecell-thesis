@@ -14,6 +14,7 @@ from placecell_research.spatial_model.representation_contract import (
     representation_view_specs,
 )
 
+from .acceleration import validate_acceleration
 from .loader import revalidate_config
 from .reuse import summarize_reuse
 from .schema import ExperimentConfig, SpatialModelConfig, StudyConfig
@@ -321,6 +322,8 @@ def validate_experiment_config(config: ExperimentConfig) -> list[str]:
             raise ValueError("Split fractions must sum to 1.0.")
     _validate_input_corruption(config)
     _validate_regularization(config)
+    training = config.spatial_model.training
+    validate_acceleration(config.spatial_model, training, training.device)
     _validate_representation_views(config)
     _validate_code_block_sparsifiers(config)
     _validate_simplex_objectives(config)

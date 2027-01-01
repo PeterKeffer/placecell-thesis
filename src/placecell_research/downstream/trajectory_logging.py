@@ -17,6 +17,7 @@ from ..analysis.world_overlay import (
     apply_plot_bounds,
     draw_landmarks_on_axis,
     draw_world_segments_on_axis,
+    heading_on_map,
     overlay_bounds,
     resolve_world_overlay,
 )
@@ -267,6 +268,7 @@ class TrainingTrajectoryRecorder:
     ) -> None:
         if heading is None:
             return
+        heading = heading_on_map(float(heading), self.env_id)
         x_limits = axis.get_xlim()
         y_limits = axis.get_ylim()
         arrow_length = max(
@@ -275,8 +277,8 @@ class TrainingTrajectoryRecorder:
         axis.arrow(
             float(position_xy[0]),
             float(position_xy[1]),
-            np.cos(float(heading)) * arrow_length,
-            np.sin(float(heading)) * arrow_length,
+            np.cos(heading) * arrow_length,
+            np.sin(heading) * arrow_length,
             color="#f28e2b",
             width=max(arrow_length * 0.045, 0.015),
             head_width=max(arrow_length * 0.22, 0.12),

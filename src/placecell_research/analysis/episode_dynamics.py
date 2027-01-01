@@ -14,9 +14,11 @@ from .figures import figure_to_rgb_array, save_gif
 from .world_overlay import (
     POSITION_X_LABEL,
     POSITION_Y_LABEL,
+    WorldOverlay,
     apply_plot_bounds,
     draw_landmarks_on_axis,
     draw_world_segments_on_axis,
+    heading_on_map,
     resolve_world_overlay,
 )
 
@@ -118,19 +120,19 @@ def draw_heading_arrow(
     positions: np.ndarray,
     headings: np.ndarray | None,
     current_index: int,
-) -> None:
+) -> plt.Artist | None:
     if headings is None or current_index >= len(headings):
-        return
+        return None
     heading_value = float(headings[current_index])
     if not np.isfinite(heading_value):
-        return
+        return None
     span = np.ptp(positions, axis=0)
     arrow_length = max(float(np.max(span)) * 0.06, 0.2)
     origin_x = float(positions[current_index, 0])
     origin_y = float(positions[current_index, 1])
     delta_x = float(np.cos(heading_value) * arrow_length)
     delta_y = float(np.sin(heading_value) * arrow_length)
-    axis.arrow(
+    return axis.arrow(
         origin_x,
         origin_y,
         delta_x,
@@ -144,7 +146,9 @@ def draw_heading_arrow(
     )
 
 
-def _draw_heading_compass(axis: plt.Axes, heading_value: float | None) -> None:
+def _draw_heading_compass(
+    axis: plt.Axes, heading_value: float | None, *, world_overlay: WorldOverlay | None
+) -> None:
     axis.set_aspect("equal")
     axis.set_xlim(-1.1, 1.1)
     axis.set_ylim(-1.1, 1.1)
@@ -158,6 +162,8 @@ def _draw_heading_compass(axis: plt.Axes, heading_value: float | None) -> None:
     if heading_value is None or not np.isfinite(heading_value):
         axis.set_title("Head direction unavailable", fontsize=9)
         return
+    if world_overlay is not None and world_overlay.y_down:
+        heading_value = -heading_value
     delta_x = float(np.cos(heading_value) * 0.82)
     delta_y = float(np.sin(heading_value) * 0.82)
     axis.arrow(
@@ -219,7 +225,7 @@ def _episode_frame(
         if headings is None or current_index >= len(headings)
         else float(headings[current_index])
     )
-    _draw_heading_compass(axes[1, 0], heading_value)
+    _draw_heading_compass(axes[1, 0], heading_value, world_overlay=world_overlay)
 
     activation_grid = arrange_activation_grid(
         current_values,
@@ -282,7 +288,10 @@ class EpisodeDynamicsModule:
         headings = (
             None
             if analysis_input.heading is None
-            else analysis_input.heading[episode_index, :episode_length]
+            else heading_on_map(
+                analysis_input.heading[episode_index, :episode_length],
+                analysis_input.metadata.get("env_id"),
+            )
         )
         rgb_episode = (
             None
@@ -370,7 +379,7 @@ class EpisodeDynamicsModule:
         axes[1].legend(loc="best")
 
         final_heading = None if headings is None or len(headings) == 0 else float(headings[-1])
-        _draw_heading_compass(axes[2], final_heading)
+        _draw_heading_compass(axes[2], final_heading, world_overlay=world_overlay)
 
         activation_image = axes[3].imshow(
             selected_activations.T,

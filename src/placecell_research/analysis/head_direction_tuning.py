@@ -6,24 +6,28 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from scipy import fft
 
 from ..numerics.circular import EPS, circular_vector, peak_to_mean
 from ..numerics.place_cell_quality import benjamini_hochberg
 from ..numerics.rate_map_kernels import (
     compute_spatial_bin_assignments,
-    scatter_add_over_units,
+    every_step_valid,
+    scatter_add_clipped_over_units,
 )
 from ..numerics.work_blocks import run_over_index_blocks
 from .base import AnalysisInput, AnalysisResult
 from .directionality import valid_steps_per_episode
 from .helpers import write_csv
-from .shift_nulls import circular_shift_step_layout, draw_circular_shift_offsets
-from .world_overlay import overlay_bounds, resolve_world_overlay
+from .shift_nulls import draw_circular_shift_offsets
+from .world_overlay import heading_on_map, overlay_bounds, resolve_world_overlay
 
 _TWO_PI = 2.0 * np.pi
-_NULL_SCRATCH_BYTES = 128 * 1024 * 1024
 _NULL_MIN_SHIFT_FRACTION = 0.05
 _NULL_RNG_SEED = 0
+# A constant unit ties with its null up to float32 rounding, or float64 rounding at length zero.
+_NULL_TIE_RELATIVE_TOLERANCE = 1e-7
+_NULL_TIE_ABSOLUTE_TOLERANCE = 1e-12
 
 
 @dataclass(slots=True)
@@ -62,7 +66,9 @@ class HeadDirectionTuningModule:
             per_unit = _head_direction_metrics_per_unit(
                 representation=analysis_input.representation,
                 position_xy=analysis_input.position_xy,
-                heading=analysis_input.heading,
+                heading=heading_on_map(
+                    analysis_input.heading, analysis_input.metadata.get("env_id")
+                ),
                 valid_mask=analysis_input.valid_mask,
                 num_heading_bins=num_heading_bins,
                 num_bins_x=num_bins_x,
@@ -206,14 +212,12 @@ def _head_direction_metrics_per_unit(
     codes = representation.reshape(-1, num_units)
     positions = position_xy.reshape(-1, 2)
     headings = heading.reshape(-1)
-    if valid_mask is not None:
+    if not every_step_valid(valid_mask):
         keep = valid_mask.reshape(-1).astype(bool, copy=False)
         codes, positions, headings = codes[keep], positions[keep], headings[keep]
     if codes.shape[0] == 0:
         return per_unit
 
-    rates = np.clip(codes, 0.0, None).astype(np.float64)
-    fire_rate = (np.abs(codes) > 1e-4).mean(axis=0)
     heading_bins = (
         np.floor((headings % _TWO_PI) / (_TWO_PI / num_heading_bins)).astype(int)
     ) % num_heading_bins
@@ -237,9 +241,14 @@ def _head_direction_metrics_per_unit(
         .astype(np.float64)
         .reshape(num_spatial_bins, num_heading_bins)
     )
-    combined_activity = scatter_add_over_units(
-        combined_bins, rates, num_spatial_bins * num_heading_bins
-    ).reshape(num_spatial_bins, num_heading_bins, num_units)
+    combined_activity, active_counts, _ = scatter_add_clipped_over_units(
+        combined_bins,
+        codes,
+        num_spatial_bins * num_heading_bins,
+        active_threshold=1e-4,
+    )
+    combined_activity = combined_activity.reshape(num_spatial_bins, num_heading_bins, num_units)
+    fire_rate = active_counts / float(codes.shape[0])
 
     occupied_spatial = combined_occupancy.sum(axis=1)
     occupied_spatial_mask = occupied_spatial >= float(min_occupancy_per_bin)
@@ -331,7 +340,7 @@ def _head_direction_metrics_per_unit(
     if num_null_shuffles > 0 and assessable_units.any():
         observed_lengths = per_unit["heading_vector_length"]
         null_matrix = _heading_vector_length_null_matrix(
-            rates,
+            codes,
             heading_bins=heading_bins,
             heading_occupancy=heading_occupancy,
             sampled_heading_mask=sampled_heading_mask,
@@ -342,7 +351,10 @@ def _head_direction_metrics_per_unit(
         null_finite = np.isfinite(null_matrix)
         draw_counts = null_finite.sum(axis=0)
         calibrated = assessable_units & np.isfinite(observed_lengths) & (draw_counts > 0)
-        exceed_counts = np.sum(null_finite & (null_matrix >= observed_lengths[None, :]), axis=0)
+        tie_threshold = (
+            observed_lengths * (1.0 - _NULL_TIE_RELATIVE_TOLERANCE) - _NULL_TIE_ABSOLUTE_TOLERANCE
+        )
+        exceed_counts = np.sum(null_finite & (null_matrix >= tie_threshold[None, :]), axis=0)
         per_unit["heading_vector_length_null_p"][calibrated] = (
             (1.0 + exceed_counts[calibrated]) / (1.0 + draw_counts[calibrated])
         ).astype(np.float32)
@@ -374,8 +386,13 @@ def _heading_vector_length_null_matrix(
     episode_lengths: np.ndarray,
     num_null_shuffles: int,
 ) -> np.ndarray:
-    """[num_null_shuffles, num_units] resultant lengths under the circular-shift null."""
-    num_samples, num_units = rates.shape
+    """[num_null_shuffles, num_units] resultant lengths under the circular-shift null.
+
+    A unit's weighted rate sum at every possible shift of an episode is the circular
+    cross-correlation of its rates with the per-step weights, so one FFT per episode
+    serves all shuffles.
+    """
+    num_units = rates.shape[1]
     with np.errstate(divide="ignore", invalid="ignore"):
         inverse_occupancy = np.where(sampled_heading_mask, 1.0 / heading_occupancy, 0.0)
     bin_weights = np.stack(
@@ -387,69 +404,40 @@ def _heading_vector_length_null_matrix(
     )
 
     rng = np.random.default_rng(_NULL_RNG_SEED)
-    shuffle_offsets = [
-        draw_circular_shift_offsets(episode_lengths, rng, _NULL_MIN_SHIFT_FRACTION)
-        for _ in range(num_null_shuffles)
-    ]
-    step_layout = circular_shift_step_layout(episode_lengths, np.arange(num_samples))
-    null_matrix = np.full((num_null_shuffles, num_units), np.nan, dtype=np.float32)
-
-    batch_size = _null_shuffle_batch(num_samples, num_null_shuffles)
-    for start in range(0, num_null_shuffles, batch_size):
-        batch = min(batch_size, num_null_shuffles - start)
-        shifted_heading_bins = _shifted_heading_labels(
-            heading_bins,
-            step_layout=step_layout,
-            offsets=shuffle_offsets[start : start + batch],
-        )
-        sample_weights = _batch_sample_weights(bin_weights, shifted_heading_bins)
-
-        projected = sample_weights @ rates
-        total_rates, cosine_parts, sine_parts = projected[0::3], projected[1::3], projected[2::3]
-        has_rate = total_rates > EPS
-        null_matrix[start : start + batch][has_rate] = (
-            np.hypot(cosine_parts[has_rate], sine_parts[has_rate]) / total_rates[has_rate]
-        )
-    return null_matrix
-
-
-def _shifted_heading_labels(
-    heading_bins: np.ndarray,
-    *,
-    step_layout: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
-    offsets: list[np.ndarray],
-) -> np.ndarray:
-    """[batch, num_samples] heading label each sample's rate is scored against after a roll."""
-    step_episode, episode_start, episode_length, step_within_episode = step_layout
-    return np.stack(
+    shuffle_offsets = np.stack(
         [
-            heading_bins[
-                episode_start + ((step_within_episode + shift[step_episode]) % episode_length)
-            ]
-            for shift in offsets
+            draw_circular_shift_offsets(episode_lengths, rng, _NULL_MIN_SHIFT_FRACTION)
+            for _ in range(num_null_shuffles)
         ]
     )
+    step_weights = bin_weights[:, heading_bins]
+    episode_stops = np.cumsum(episode_lengths)
+    null_matrix = np.full((num_null_shuffles, num_units), np.nan, dtype=np.float32)
 
+    def score_units(unit_indices: range) -> None:
+        units = slice(unit_indices.start, unit_indices.stop)
+        weighted_sums = np.zeros((3, len(unit_indices), num_null_shuffles))
+        for episode_index, stop in enumerate(episode_stops):
+            length = int(episode_lengths[episode_index])
+            steps = slice(stop - length, stop)
+            episode_rates = np.clip(rates[steps, units], 0.0, None).astype(np.float64, copy=False)
+            conjugate_rate_spectrum = fft.rfft(episode_rates.T, axis=1).conj()
+            weight_spectra = fft.rfft(step_weights[:, steps], axis=1)
+            for weighted_sum, weight_spectrum in zip(weighted_sums, weight_spectra, strict=True):
+                sum_at_shift = fft.irfft(
+                    conjugate_rate_spectrum * weight_spectrum, n=length, axis=1
+                )
+                weighted_sum += sum_at_shift[:, shuffle_offsets[:, episode_index]]
+        total_rates, cosine_parts, sine_parts = weighted_sums
+        has_rate = total_rates > EPS
+        vector_lengths = np.full(total_rates.shape, np.nan, dtype=np.float32)
+        vector_lengths[has_rate] = (
+            np.hypot(cosine_parts[has_rate], sine_parts[has_rate]) / total_rates[has_rate]
+        )
+        null_matrix[:, units] = vector_lengths.T
 
-def _batch_sample_weights(bin_weights: np.ndarray, shifted_heading_bins: np.ndarray) -> np.ndarray:
-    """Per-sample (total, cosine, sine) weight rows, three per shuffle in the batch."""
-    batch, num_samples = shifted_heading_bins.shape
-    sample_weights = np.empty((3 * batch, num_samples), dtype=np.float64)
-
-    def gather_shuffle_rows(shuffle_indices: range) -> None:
-        for shuffle_index in shuffle_indices:
-            sample_weights[3 * shuffle_index : 3 * shuffle_index + 3] = bin_weights[
-                :, shifted_heading_bins[shuffle_index]
-            ]
-
-    run_over_index_blocks(batch, gather_shuffle_rows)
-    return sample_weights
-
-
-def _null_shuffle_batch(num_samples: int, num_null_shuffles: int) -> int:
-    """Shuffles per matmul, capped so the batch scratch stays inside _NULL_SCRATCH_BYTES."""
-    scratch_bytes_per_shuffle = num_samples * 40
-    return max(1, min(num_null_shuffles, _NULL_SCRATCH_BYTES // scratch_bytes_per_shuffle))
+    run_over_index_blocks(num_units, score_units, uses_blas=False)
+    return null_matrix
 
 
 def _normalized_spatial_information(

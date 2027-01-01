@@ -162,7 +162,8 @@ def overlay_heading_indicator(frame: np.ndarray, heading: float | None) -> np.nd
     output = _blend_color(output, ring_mask, (255, 255, 255), alpha=0.95)
     output = _blend_color(output, center_mask, (255, 255, 255), alpha=0.95)
 
-    heading_value = float(heading)
+    # Both simulators turn clockwise on the top-down map as it is drawn.
+    heading_value = -float(heading)
     arrow_length = radius - 2
     end_x = center_x + np.cos(heading_value) * arrow_length
     end_y = center_y - np.sin(heading_value) * arrow_length

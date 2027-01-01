@@ -371,7 +371,7 @@ def test_compute_rate_maps_uses_one_activity_bincount_per_chunk(monkeypatch) -> 
     )
 
     assert result.rate_maps.shape == (3, 2, 3)
-    assert bincount_calls == 2
+    assert bincount_calls == 1
 
 
 def test_compute_rate_maps_from_episode_statistics_matches_canonical_path() -> None:
@@ -449,7 +449,7 @@ def test_episode_activity_sum_chunks_use_one_bincount_per_chunk(monkeypatch) -> 
 
     assert len(chunks) == 1
     assert chunks[0][2].shape == (2, 2, 6)
-    assert bincount_calls == 1
+    assert bincount_calls == 0
 
 
 def test_bin_consistency_chunk_avoids_per_unit_episode_mean_allocations(monkeypatch) -> None:

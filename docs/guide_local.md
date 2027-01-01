@@ -41,6 +41,15 @@ pc doctor
 
 The museum environment (JAXenstein) renders in JAX and needs no display or EGL setup.
 
+On Apple Silicon with macOS 27, importing SciPy can fail with `__DATA/__thread_bss`.
+In the active Python 3.12 environment, select the other ARM build of the same pinned
+SciPy version. This command leaves PyTorch and the other dependencies in place.
+
+```bash
+MACOSX_DEPLOYMENT_TARGET=12.0 uv pip install --python-platform aarch64-apple-darwin \
+  --reinstall-package scipy --no-deps -c constraints.txt scipy
+```
+
 ## 2. Smoke test
 
 ```bash

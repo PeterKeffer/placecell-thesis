@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from placecell_research.analysis import head_direction_tuning
 from placecell_research.analysis.base import AnalysisInput
 from placecell_research.analysis.head_direction_tuning import HeadDirectionTuningModule
 from placecell_research.analysis.registry import ANALYSIS_MODULES
+from placecell_research.analysis.shift_nulls import draw_circular_shift_offsets
 
 
 def test_head_direction_tuning_is_registered_for_config_use() -> None:
@@ -249,23 +251,58 @@ def test_hd_null_draws_every_configured_shuffle(tmp_path, analysis_settings) -> 
     assert np.all(exceedance_counts <= num_shuffles + 1e-4)
 
 
-def test_hd_null_is_invariant_to_the_shuffle_batch_size(
-    tmp_path, monkeypatch, analysis_settings
-) -> None:
-    """The batched null must reproduce the one-shuffle-at-a-time permutation stream exactly."""
-    analysis_input = _build_input()
-    batched = HeadDirectionTuningModule().run(
-        analysis_input, tmp_path / "batched", analysis_settings(**_config())
-    )
-    monkeypatch.setattr(head_direction_tuning, "_NULL_SCRATCH_BYTES", 1)
-    assert head_direction_tuning._null_shuffle_batch(len(analysis_input.heading.ravel()), 100) == 1
+@pytest.mark.parametrize("workers", [1, 4])
+def test_hd_null_matches_rolled_headings(monkeypatch, workers) -> None:
+    """The FFT null must equal scoring each episode against its explicitly rolled headings."""
+    monkeypatch.setenv("PLACECELL_ANALYSIS_WORKERS", str(workers))
+    rng = np.random.default_rng(3)
+    episode_lengths = np.asarray([1, 64, 97, 2, 150], dtype=np.int64)
+    num_samples, num_units, num_heading_bins = int(episode_lengths.sum()), 7, 12
+    rates = rng.random((num_samples, num_units)) * (rng.random((num_samples, num_units)) < 0.3)
+    rates[:, 2] = 0.0
+    rates[:, 3] = 0.7
+    heading_bins = rng.integers(0, num_heading_bins - 1, num_samples)
+    occupancy = np.bincount(heading_bins, minlength=num_heading_bins).astype(np.float64)
+    sampled = occupancy > 0
+    heading_vectors = np.exp(2j * np.pi * (np.arange(num_heading_bins) + 0.5) / num_heading_bins)
+    episode_stops = np.cumsum(episode_lengths)
 
-    one_at_a_time = HeadDirectionTuningModule().run(
-        analysis_input, tmp_path / "single", analysis_settings(**_config())
+    shift_rng = np.random.default_rng(head_direction_tuning._NULL_RNG_SEED)
+    expected = np.full((25, num_units), np.nan)
+    for shuffle_index in range(25):
+        offsets = draw_circular_shift_offsets(
+            episode_lengths, shift_rng, head_direction_tuning._NULL_MIN_SHIFT_FRACTION
+        )
+        rolled_bins = np.concatenate(
+            [
+                np.roll(heading_bins[stop - length : stop], -offset)
+                for stop, length, offset in zip(
+                    episode_stops, episode_lengths, offsets, strict=True
+                )
+            ]
+        )
+        for unit_index in range(num_units):
+            sums = np.bincount(
+                rolled_bins, weights=rates[:, unit_index], minlength=num_heading_bins
+            )
+            means = sums[sampled] / occupancy[sampled]
+            if means.sum() > 0:
+                expected[shuffle_index, unit_index] = (
+                    abs(np.sum(means * heading_vectors[sampled])) / means.sum()
+                )
+
+    actual = head_direction_tuning._heading_vector_length_null_matrix(
+        rates,
+        heading_bins=heading_bins,
+        heading_occupancy=occupancy,
+        sampled_heading_mask=sampled,
+        heading_vectors=heading_vectors,
+        episode_lengths=episode_lengths,
+        num_null_shuffles=25,
     )
 
-    for name, values in batched.per_unit_metrics.items():
-        assert np.array_equal(values, one_at_a_time.per_unit_metrics[name], equal_nan=True), name
+    assert np.isnan(actual[:, 2]).all()
+    np.testing.assert_allclose(actual, expected, rtol=1e-6)
 
 
 def test_hd_vector_length_requires_circular_coverage(tmp_path, analysis_settings) -> None:
@@ -297,24 +334,3 @@ def test_hd_vector_length_requires_circular_coverage(tmp_path, analysis_settings
 
     assert result.metadata["head_direction_assessable_unit_count"] == 0
     assert not np.isfinite(result.per_unit_metrics["heading_vector_length"]).any()
-
-
-def test_shifted_heading_labels_are_a_per_episode_roll() -> None:
-    """The null must roll inside episodes and move no heading label between them."""
-    episode_lengths = np.asarray([7, 5], dtype=np.int64)
-    heading_bins = np.arange(12) % 6
-    offsets = [np.asarray([2, 3], dtype=np.int64), np.asarray([5, 1], dtype=np.int64)]
-
-    shifted = head_direction_tuning._shifted_heading_labels(
-        heading_bins,
-        step_layout=head_direction_tuning.circular_shift_step_layout(
-            episode_lengths, np.arange(heading_bins.size)
-        ),
-        offsets=offsets,
-    )
-
-    assert shifted.shape == (2, 12)
-    for row, offset in zip(shifted, offsets, strict=False):
-        np.testing.assert_array_equal(row[:7], np.roll(heading_bins[:7], -int(offset[0])))
-        np.testing.assert_array_equal(row[7:], np.roll(heading_bins[7:], -int(offset[1])))
-        np.testing.assert_array_equal(np.sort(row[:7]), np.sort(heading_bins[:7]))

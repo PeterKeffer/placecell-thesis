@@ -28,7 +28,10 @@ class VICRegObjective(ConfiguredObjective):
         )
         for target_name in self.config.targets:
             target = bundle.get_representation(target_name)
-            flat_target = flatten_valid_steps(target, target_mask)
+            if bundle.metadata.get("all_steps_valid", False) and self.config.anchor_stride == 1:
+                flat_target = target.flatten(0, 1)
+            else:
+                flat_target = flatten_valid_steps(target, target_mask)
             if flat_target.shape[0] < 2:
                 losses.append(target.sum() * 0.0)
                 continue

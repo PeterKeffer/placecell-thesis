@@ -1,9 +1,10 @@
-"""UMAP topology analysis for spatial representations."""
+"""UMAP, AnchorMap, MDS, and Isomap topology analysis for spatial representations."""
 
 from __future__ import annotations
 
 import importlib
 import logging
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +24,7 @@ from ..numerics.rate_map_kernels import (
     compute_spatial_bin_assignments,
     flatten_valid_steps,
     flatten_vector_field,
+    scatter_add_over_units,
 )
 from .base import AnalysisInput, AnalysisResult
 from .helpers import (
@@ -44,27 +46,37 @@ from .world_overlay import (
 logger = logging.getLogger(__name__)
 
 _DEGENERATE_ACTIVATION_TOLERANCE = 1e-8
+_ANCHORMAP_MIN_SAMPLES = 16
 
 
 class _DegenerateRepresentationError(ValueError):
     """The feature matrix is collapsed, so every embedding of it would be undefined."""
 
 
-def _ensure_embeddable_features(features: np.ndarray, *, embedder: str) -> None:
+class _InsufficientSamplesError(ValueError):
+    """Fewer samples than an embedder requires."""
+
+
+def _ensure_embeddable_features(
+    features: np.ndarray,
+    *,
+    embedder: str,
+    tolerance: float = _DEGENERATE_ACTIVATION_TOLERANCE,
+) -> None:
     """Reject a collapsed feature matrix before it reaches an eigensolver."""
     if not np.isfinite(features).all():
         raise _DegenerateRepresentationError(
             f"representation degenerate: the {embedder} input holds non-finite activations."
         )
     largest_activation = float(np.abs(features).max()) if features.size else 0.0
-    if largest_activation <= _DEGENERATE_ACTIVATION_TOLERANCE:
+    if largest_activation <= tolerance:
         raise _DegenerateRepresentationError(
             f"representation degenerate: the largest activation reaching {embedder} is "
-            f"{largest_activation:.3e}, at or below {_DEGENERATE_ACTIVATION_TOLERANCE:.0e}, "
+            f"{largest_activation:.3e}, at or below {tolerance:.0e}, "
             "so the code is effectively zero."
         )
     largest_deviation = float(np.abs(features - features.mean(axis=0, keepdims=True)).max())
-    if largest_deviation <= _DEGENERATE_ACTIVATION_TOLERANCE:
+    if largest_deviation <= tolerance:
         raise _DegenerateRepresentationError(
             f"representation degenerate: every sample reaching {embedder} carries the same code "
             f"(largest deviation from the population mean is {largest_deviation:.3e}), so all "
@@ -90,6 +102,35 @@ def _load_umap_estimator() -> type[Any]:
             "topology_umap requires the optional runtime dependency `umap-learn`. "
             "Reinstall the environment so the updated project dependencies are available."
         ) from error
+
+
+def _load_anchormap_estimator() -> type[Any]:
+    try:
+        return importlib.import_module("anchormap").AnchorMap
+    except ImportError as error:  # pragma: no cover
+        raise ImportError(
+            "topology_anchormap requires the runtime dependency `anchormap`. "
+            "Reinstall the environment so the updated project dependencies are available."
+        ) from error
+
+
+def _l2_normalize_rows(features: np.ndarray) -> np.ndarray:
+    """Unit-normalize nonzero rows so Euclidean distance tracks cosine distance."""
+    array = np.asarray(features, dtype=np.float64)
+    norms = np.linalg.norm(array, axis=1, keepdims=True)
+    safe_norms = np.where(norms > 0.0, norms, 1.0)
+    return np.where(norms > 0.0, array / safe_norms, 0.0).astype(np.float32, copy=False)
+
+
+def _resolve_anchormap_n_jobs(config: dict[str, Any]) -> int | None:
+    configured = config.get("anchormap_n_jobs")
+    if configured is not None:
+        return int(configured)
+    # On macOS, faiss-cpu and anchormap load separate libomp.dylib runtimes
+    # that segfault when running multi-threaded OpenMP regions together.
+    if sys.platform == "darwin":
+        return 1
+    return None
 
 
 def _resolve_heading_values(flattened_heading: np.ndarray | None) -> np.ndarray | None:
@@ -179,6 +220,40 @@ def _fit_isomap_embedding(features: np.ndarray, *, metric: str, n_neighbors: int
     return np.asarray(estimator.fit_transform(features), dtype=np.float32)
 
 
+def _fit_anchormap_embedding(
+    features: np.ndarray, *, metric: str, config: dict[str, Any]
+) -> np.ndarray:
+    """AnchorMap to 2D, preserving local neighborhoods and global layout."""
+    if len(features) < _ANCHORMAP_MIN_SAMPLES:
+        raise _InsufficientSamplesError(
+            f"AnchorMap requires at least {_ANCHORMAP_MIN_SAMPLES} samples, got {len(features)}."
+        )
+    _ensure_embeddable_features(features, embedder="AnchorMap")
+    if metric == "cosine":
+        inputs = _l2_normalize_rows(features)
+        # Unit-normalized float32 vectors on a single ray still differ by ~1e-7 from rounding.
+        _ensure_embeddable_features(inputs, embedder="AnchorMap", tolerance=1e-6)
+    else:
+        inputs = np.asarray(features, dtype=np.float32)
+    perplexity = config.get("anchormap_perplexity")
+    n_neighbors = config.get("anchormap_n_neighbors")
+    inference_threads = torch.get_num_threads()
+    try:
+        estimator = _load_anchormap_estimator()(
+            preset=str(config.get("anchormap_preset", "default")),
+            device=str(config.get("anchormap_device", "auto")),
+            perplexity=None if perplexity is None else float(perplexity),
+            n_neighbors=None if n_neighbors is None else int(n_neighbors),
+            global_target=config.get("anchormap_global_target"),
+            n_components=2,
+            n_jobs=_resolve_anchormap_n_jobs(config),
+            random_state=int(config.get("manifold_random_seed", 42)),
+        )
+        return np.asarray(estimator.fit_transform(inputs), dtype=np.float32)
+    finally:
+        torch.set_num_threads(inference_threads)
+
+
 def _fit_pooled_manifold_embedding(
     features: np.ndarray, *, method: str, config: dict[str, Any]
 ) -> np.ndarray:
@@ -193,6 +268,8 @@ def _fit_pooled_manifold_embedding(
         return _fit_isomap_embedding(
             features, metric=metric, n_neighbors=int(config.get("isomap_n_neighbors", 10))
         )
+    if method == "anchormap":
+        return _fit_anchormap_embedding(features, metric=metric, config=config)
     raise ValueError(f"Unknown manifold embedding method: {method!r}.")
 
 
@@ -278,10 +355,8 @@ def _compute_pooled_spatial_bins(
     if len(keep_bins) < 4:
         return None
 
-    feature_sums = np.zeros((num_bins, features.shape[-1]), dtype=np.float32)
-    position_sums = np.zeros((num_bins, 2), dtype=np.float32)
-    np.add.at(feature_sums, linear_bins, features)
-    np.add.at(position_sums, linear_bins, positions)
+    feature_sums = scatter_add_over_units(linear_bins, features, num_bins)
+    position_sums = scatter_add_over_units(linear_bins, positions, num_bins)
 
     pooled_features = feature_sums[keep_bins] / counts[keep_bins, None]
     pooled_positions = position_sums[keep_bins] / counts[keep_bins, None]
@@ -821,7 +896,12 @@ def _run_pooled_embedding(
     section_started_at = perf_counter()
     try:
         pooled_embedding = embed_fn(pooled_features)
-    except (_DisconnectedKNNGraphError, _DegenerateRepresentationError, ArpackError) as error:
+    except (
+        _DisconnectedKNNGraphError,
+        _DegenerateRepresentationError,
+        _InsufficientSamplesError,
+        ArpackError,
+    ) as error:
         record_timing(timing_seconds, metric_prefix, section_started_at)
         reason = _degenerate_skip_reason(error, embedder=label)
         logger.warning(
@@ -947,6 +1027,130 @@ def _run_pooled_embedding(
     )
 
 
+def _run_step_embedding(
+    analysis_input: AnalysisInput,
+    output_dir: Path,
+    *,
+    embed_fn: Callable[[np.ndarray], np.ndarray],
+    label: str,
+    metric_prefix: str,
+    embedding_label: str,
+    figure_stem: str,
+    module_dir_name: str,
+    world_title_prefix: str,
+    skipped_metadata_key: str,
+    max_points: int,
+    trustworthiness_neighbors: int,
+    random_seed: int,
+    timing_seconds: dict[str, float],
+    flattened_features: np.ndarray,
+    flattened_positions: np.ndarray,
+) -> tuple[dict[str, float], dict[str, Path], dict[str, Any]]:
+    """Subsample valid timesteps, embed with embed_fn, score, and render step figures."""
+    env_id = str(analysis_input.metadata.get("env_id", ""))
+    module_dir = output_dir / module_dir_name
+
+    section_started_at = perf_counter()
+    step_indices = subsample_indices(len(flattened_features), max(4, max_points), random_seed)
+    step_features = flattened_features[step_indices].astype(np.float32, copy=False)
+    step_positions = flattened_positions[step_indices].astype(np.float32, copy=False)
+    flattened_heading = _resolve_heading_values(
+        flatten_vector_field(analysis_input.heading, analysis_input.valid_mask)
+    )
+    if flattened_heading is None:
+        step_third_panel = np.linspace(0.0, 1.0, num=len(step_features), dtype=np.float32)
+        step_third_title = "Colored by sample order"
+        step_third_cmap = "cividis"
+    else:
+        step_third_panel = flattened_heading[step_indices]
+        step_third_title = _HEADING_PANEL_TITLE
+        step_third_cmap = "twilight"
+    record_timing(timing_seconds, "subsample_steps", section_started_at)
+
+    section_started_at = perf_counter()
+    try:
+        step_embedding = embed_fn(step_features)
+    except (_DegenerateRepresentationError, _InsufficientSamplesError, ArpackError) as error:
+        record_timing(timing_seconds, metric_prefix, section_started_at)
+        reason = _degenerate_skip_reason(error, embedder=label)
+        logger.warning(
+            "%s skipped for %s (%s): %s",
+            figure_stem,
+            analysis_input.source_name,
+            analysis_input.split_name,
+            reason,
+        )
+        return (
+            {
+                f"{metric_prefix}_skipped": 1.0,
+                f"{metric_prefix}_trustworthiness": float("nan"),
+                f"{metric_prefix}_points": float(len(step_features)),
+                f"{metric_prefix}_feature_dim": float(step_features.shape[-1]),
+            },
+            {},
+            {skipped_metadata_key: reason},
+        )
+    record_timing(timing_seconds, metric_prefix, section_started_at)
+
+    section_started_at = perf_counter()
+    step_trustworthiness = compute_trustworthiness(
+        step_features,
+        step_embedding,
+        neighbor_count=trustworthiness_neighbors,
+    )
+    record_timing(timing_seconds, "step_trustworthiness", section_started_at)
+
+    step_figure_path = module_dir / (
+        f"{figure_stem}__{analysis_input.source_name}__{analysis_input.split_name}.png"
+    )
+    section_started_at = perf_counter()
+    _write_embedding_figure(
+        step_figure_path,
+        step_embedding,
+        step_positions,
+        env_id=env_id,
+        title_prefix=f"{analysis_input.source_name} step-wise {label}",
+        trustworthiness_score=step_trustworthiness,
+        third_panel_values=step_third_panel,
+        third_panel_title=step_third_title,
+        third_panel_cmap=step_third_cmap,
+        embedding_label=embedding_label,
+    )
+    record_timing(timing_seconds, "render_step_figure", section_started_at)
+
+    step_world_by_representation_path = module_dir / (
+        f"{figure_stem}_world_by_representation__"
+        f"{analysis_input.source_name}__{analysis_input.split_name}.png"
+    )
+    section_started_at = perf_counter()
+    _write_world_by_representation_figure(
+        step_world_by_representation_path,
+        step_embedding,
+        step_positions,
+        env_id=env_id,
+        title_prefix=world_title_prefix,
+        embedding_label=embedding_label,
+    )
+    record_timing(
+        timing_seconds,
+        "render_step_world_by_representation",
+        section_started_at,
+    )
+
+    return (
+        {
+            f"{metric_prefix}_trustworthiness": step_trustworthiness,
+            f"{metric_prefix}_points": float(len(step_features)),
+            f"{metric_prefix}_feature_dim": float(step_features.shape[-1]),
+        },
+        {
+            f"{metric_prefix}_embedding": step_figure_path,
+            f"{metric_prefix}_world_by_representation": step_world_by_representation_path,
+        },
+        {},
+    )
+
+
 @dataclass(slots=True)
 class _TopologyUMAPModuleBase:
     """Visualize whether local latent neighborhoods preserve spatial structure."""
@@ -972,110 +1176,32 @@ class _TopologyUMAPModuleBase:
         if len(flattened_features) < 4:
             raise ValueError("topology_umap requires at least 4 valid timesteps.")
 
-        env_id = str(analysis_input.metadata.get("env_id", ""))
         random_seed = int(config.get("umap_random_seed", 42))
-        module_dir = output_dir / self.name
         metrics: dict[str, float] = {}
         figures: dict[str, Path] = {}
         metadata: dict[str, Any] = {}
         if self.emit_steps:
-            section_started_at = perf_counter()
-            step_indices = subsample_indices(
-                len(flattened_features),
-                max(4, int(config.get("umap_max_points", 4096))),
-                random_seed,
+            step_metrics, step_figures, step_metadata = _run_step_embedding(
+                analysis_input,
+                output_dir,
+                embed_fn=lambda features: _fit_umap_embedding(features, config),
+                label="UMAP",
+                metric_prefix="step_umap",
+                embedding_label="UMAP",
+                figure_stem="topology_umap_steps",
+                module_dir_name=self.name,
+                world_title_prefix=f"{analysis_input.source_name} step-wise representation map",
+                skipped_metadata_key="topology_umap_steps_skipped_reason",
+                max_points=int(config.get("umap_max_points", 4096)),
+                trustworthiness_neighbors=int(config.get("umap_trustworthiness_neighbors", 15)),
+                random_seed=random_seed,
+                timing_seconds=timing_seconds,
+                flattened_features=flattened_features,
+                flattened_positions=flattened_positions,
             )
-            step_features = flattened_features[step_indices].astype(np.float32, copy=False)
-            step_positions = flattened_positions[step_indices].astype(np.float32, copy=False)
-            flattened_heading = _resolve_heading_values(
-                flatten_vector_field(analysis_input.heading, analysis_input.valid_mask)
-            )
-            if flattened_heading is None:
-                step_third_panel = np.linspace(0.0, 1.0, num=len(step_features), dtype=np.float32)
-                step_third_title = "Colored by sample order"
-                step_third_cmap = "cividis"
-            else:
-                step_third_panel = flattened_heading[step_indices]
-                step_third_title = _HEADING_PANEL_TITLE
-                step_third_cmap = "twilight"
-            record_timing(timing_seconds, "subsample_steps", section_started_at)
-
-            section_started_at = perf_counter()
-            try:
-                step_embedding = _fit_umap_embedding(step_features, config)
-            except (_DegenerateRepresentationError, ArpackError) as error:
-                record_timing(timing_seconds, "step_umap", section_started_at)
-                reason = _degenerate_skip_reason(error, embedder="UMAP")
-                logger.warning(
-                    "topology_umap_steps skipped for %s (%s): %s",
-                    analysis_input.source_name,
-                    analysis_input.split_name,
-                    reason,
-                )
-                metrics.update(
-                    {
-                        "step_umap_skipped": 1.0,
-                        "step_umap_trustworthiness": float("nan"),
-                        "step_umap_points": float(len(step_features)),
-                        "step_umap_feature_dim": float(step_features.shape[-1]),
-                    }
-                )
-                metadata["topology_umap_steps_skipped_reason"] = reason
-            else:
-                record_timing(timing_seconds, "step_umap", section_started_at)
-                section_started_at = perf_counter()
-                step_trustworthiness = compute_trustworthiness(
-                    step_features,
-                    step_embedding,
-                    neighbor_count=int(config.get("umap_trustworthiness_neighbors", 15)),
-                )
-                record_timing(timing_seconds, "step_trustworthiness", section_started_at)
-
-                step_figure_path = module_dir / (
-                    f"topology_umap_steps__{analysis_input.source_name}__"
-                    f"{analysis_input.split_name}.png"
-                )
-                section_started_at = perf_counter()
-                _write_embedding_figure(
-                    step_figure_path,
-                    step_embedding,
-                    step_positions,
-                    env_id=env_id,
-                    title_prefix=f"{analysis_input.source_name} step-wise UMAP",
-                    trustworthiness_score=step_trustworthiness,
-                    third_panel_values=step_third_panel,
-                    third_panel_title=step_third_title,
-                    third_panel_cmap=step_third_cmap,
-                )
-                record_timing(timing_seconds, "render_step_figure", section_started_at)
-
-                step_world_by_representation_path = module_dir / (
-                    f"topology_umap_steps_world_by_representation__"
-                    f"{analysis_input.source_name}__{analysis_input.split_name}.png"
-                )
-                section_started_at = perf_counter()
-                _write_world_by_representation_figure(
-                    step_world_by_representation_path,
-                    step_embedding,
-                    step_positions,
-                    env_id=env_id,
-                    title_prefix=f"{analysis_input.source_name} step-wise representation map",
-                )
-                record_timing(
-                    timing_seconds,
-                    "render_step_world_by_representation",
-                    section_started_at,
-                )
-
-                metrics.update(
-                    {
-                        "step_umap_trustworthiness": step_trustworthiness,
-                        "step_umap_points": float(len(step_features)),
-                        "step_umap_feature_dim": float(step_features.shape[-1]),
-                    }
-                )
-                figures["step_umap_embedding"] = step_figure_path
-                figures["step_umap_world_by_representation"] = step_world_by_representation_path
+            metrics.update(step_metrics)
+            figures.update(step_figures)
+            metadata.update(step_metadata)
 
         pooled_mode = str(config.get("umap_pool_mode", "spatial_bins"))
         if self.emit_pooled and pooled_mode == "spatial_bins":
@@ -1201,3 +1327,74 @@ class TopologyIsomapPooledModule(_PooledManifoldEmbeddingModuleBase):
     name: str = "topology_isomap_pooled"
     method: str = "isomap"
     embedding_label: str = "Isomap"
+
+
+@dataclass(slots=True)
+class TopologyAnchorMapStepsModule:
+    """AnchorMap on sampled valid timesteps: local neighborhoods with preserved global layout."""
+
+    name: str = "topology_anchormap_steps"
+    cost_tier: str = "standard"
+
+    def required_representations(self) -> set[str]:
+        return set()
+
+    def run(self, analysis_input: AnalysisInput, output_dir: Path, config: dict) -> AnalysisResult:
+        timing_seconds: dict[str, float] = {}
+
+        section_started_at = perf_counter()
+        flattened_features, flattened_positions = flatten_valid_steps(
+            analysis_input.representation,
+            analysis_input.position_xy,
+            analysis_input.valid_mask,
+        )
+        record_timing(timing_seconds, "flatten_valid_steps", section_started_at)
+        if len(flattened_features) < 4:
+            raise ValueError("topology_anchormap_steps requires at least 4 valid timesteps.")
+
+        metric = str(config.get("manifold_metric", "euclidean"))
+        metrics, figures, metadata = _run_step_embedding(
+            analysis_input,
+            output_dir,
+            embed_fn=lambda features: _fit_anchormap_embedding(
+                features, metric=metric, config=config
+            ),
+            label="AnchorMap",
+            metric_prefix="step_anchormap",
+            embedding_label="AnchorMap",
+            figure_stem=self.name,
+            module_dir_name=self.name,
+            world_title_prefix=(
+                f"{analysis_input.source_name} step-wise AnchorMap representation map"
+            ),
+            skipped_metadata_key="topology_anchormap_steps_skipped_reason",
+            max_points=int(config.get("manifold_max_points", 4096)),
+            trustworthiness_neighbors=int(config.get("manifold_trustworthiness_neighbors", 15)),
+            random_seed=int(config.get("manifold_random_seed", 42)),
+            timing_seconds=timing_seconds,
+            flattened_features=flattened_features,
+            flattened_positions=flattened_positions,
+        )
+        log_timing(
+            self.name,
+            analysis_input.source_name,
+            analysis_input.split_name,
+            timing_seconds,
+            config=config,
+        )
+        return AnalysisResult(
+            metrics=metrics,
+            per_unit_metrics={},
+            figures=figures,
+            tables={},
+            metadata={"topology_manifold_timing_seconds": timing_seconds, **metadata},
+        )
+
+
+@dataclass(slots=True)
+class TopologyAnchorMapPooledModule(_PooledManifoldEmbeddingModuleBase):
+    """AnchorMap on spatially pooled codes: local neighborhoods with preserved global layout."""
+
+    name: str = "topology_anchormap_pooled"
+    method: str = "anchormap"
+    embedding_label: str = "AnchorMap"

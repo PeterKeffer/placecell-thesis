@@ -5,9 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+import numba
 import numpy as np
 
-from ..numerics.rate_map_kernels import compute_spatial_bin_assignments
+from ..numerics.rate_map_kernels import compute_spatial_bin_assignments, every_step_valid
+from ..numerics.work_blocks import run_over_index_blocks
 from .base import AnalysisInput, AnalysisResult
 from .helpers import write_csv
 from .rate_map_metrics import nanmean_or_nan
@@ -24,6 +26,29 @@ class WithinHeadingReliability:
     pooled: np.ndarray
     within_heading: np.ndarray
     gain: np.ndarray
+
+
+@numba.njit(nogil=True)
+def _accumulate_strong_heading_counts(
+    codes: np.ndarray,
+    cell_index: np.ndarray,
+    thresholds: np.ndarray,
+    assessable: np.ndarray,
+    unit_start: int,
+    unit_stop: int,
+    strong_counts: np.ndarray,
+) -> None:
+    """Count strong activations per (spatial-bin * heading-bin, unit) in one sequential scan."""
+    num_steps = codes.shape[0]
+    for step in range(num_steps):
+        cell = cell_index[step]
+        for unit in range(unit_start, unit_stop):
+            if assessable[unit]:
+                value = codes[step, unit]
+                if value < 0.0:
+                    value = 0.0
+                if value >= thresholds[unit]:
+                    strong_counts[cell, unit] += 1
 
 
 def compute_within_heading_reliability(
@@ -43,7 +68,7 @@ def compute_within_heading_reliability(
     codes = representation.reshape(-1, num_units)
     positions = position_xy.reshape(-1, 2)
     headings = heading.reshape(-1)
-    if valid_mask is not None:
+    if not every_step_valid(valid_mask):
         keep = valid_mask.reshape(-1).astype(bool, copy=False)
         codes, positions, headings = codes[keep], positions[keep], headings[keep]
 
@@ -51,12 +76,9 @@ def compute_within_heading_reliability(
     if codes.shape[0] == 0:
         return WithinHeadingReliability(nan_units.copy(), nan_units.copy(), nan_units.copy())
 
-    rates = np.clip(codes, 0.0, None).astype(np.float64)
-    peak = rates.max(axis=0)
+    peak = np.maximum(codes.max(axis=0).astype(np.float64, copy=False), 0.0)
     assessable = peak > _EPS
-    thresholds = threshold_fraction * peak
-    strong = (rates >= thresholds[None, :]) & assessable[None, :]
-    strong = strong.astype(np.float64)
+    thresholds = (threshold_fraction * peak).astype(np.float64, copy=False)
 
     bin_index, _, _, _ = compute_spatial_bin_assignments(
         positions, num_bins_x=num_bins_x, num_bins_y=num_bins_y, bounds=bounds
@@ -65,46 +87,55 @@ def compute_within_heading_reliability(
     radians_per_bin = _TWO_PI / num_heading_bins
     quadrant = np.floor((headings % _TWO_PI) / radians_per_bin).astype(int) % num_heading_bins
 
-    pooled_rel = _reliability_per_cell(strong, bin_index, num_bins, min_steps_per_cell)
+    num_cells = num_bins * num_heading_bins
+    combined = np.ascontiguousarray(bin_index * num_heading_bins + quadrant, dtype=np.int64)
+    strong_counts = np.zeros((num_cells, num_units), dtype=np.int64)
 
-    combined = bin_index * num_heading_bins + quadrant
-    rel_cell = _reliability_per_cell(
-        strong, combined, num_bins * num_heading_bins, min_steps_per_cell
-    ).reshape(num_bins, num_heading_bins, num_units)
-    within_rel = _nanmax_over_axis(rel_cell, axis=1)
+    def accumulate_unit_block(unit_range: range) -> None:
+        _accumulate_strong_heading_counts(
+            codes,
+            combined,
+            thresholds,
+            assessable,
+            unit_range.start,
+            unit_range.stop,
+            strong_counts,
+        )
 
+    run_over_index_blocks(num_units, accumulate_unit_block)
+
+    step_counts_cell = np.bincount(combined, minlength=num_cells).astype(np.float64)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        rel_cell = strong_counts / step_counts_cell[:, None]
+    rel_cell[step_counts_cell < min_steps_per_cell, :] = np.nan
+    within_rel = _nanmax_over_axis(rel_cell.reshape(num_bins, num_heading_bins, num_units), axis=1)
+
+    pooled_strong = strong_counts.reshape(num_bins, num_heading_bins, num_units).sum(axis=1)
+    pooled_steps = step_counts_cell.reshape(num_bins, num_heading_bins).sum(axis=1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        pooled_rel = pooled_strong / pooled_steps[:, None]
+    pooled_rel[pooled_steps < min_steps_per_cell, :] = np.nan
+
+    comparable = np.isfinite(pooled_rel) & np.isfinite(within_rel) & assessable[None, :]
+    comparable_counts = comparable.sum(axis=0)
+    has_comparable = comparable_counts > 0
     pooled_per_unit = nan_units.copy()
     within_per_unit = nan_units.copy()
-    for unit in range(num_units):
-        if not assessable[unit]:
-            continue
-        pooled_column = pooled_rel[:, unit]
-        within_column = within_rel[:, unit]
-        comparable = np.isfinite(pooled_column) & np.isfinite(within_column)
-        if not comparable.any():
-            continue
-        pooled_per_unit[unit] = float(pooled_column[comparable].mean())
-        within_per_unit[unit] = float(within_column[comparable].mean())
+    if np.any(has_comparable):
+        pooled_sums = np.where(comparable, pooled_rel, 0.0).sum(axis=0)
+        within_sums = np.where(comparable, within_rel, 0.0).sum(axis=0)
+        pooled_per_unit[has_comparable] = (
+            pooled_sums[has_comparable] / comparable_counts[has_comparable]
+        )
+        within_per_unit[has_comparable] = (
+            within_sums[has_comparable] / comparable_counts[has_comparable]
+        )
 
     return WithinHeadingReliability(
         pooled=pooled_per_unit,
         within_heading=within_per_unit,
         gain=within_per_unit - pooled_per_unit,
     )
-
-
-def _reliability_per_cell(
-    strong: np.ndarray, cell_index: np.ndarray, num_cells: int, min_steps_per_cell: int
-) -> np.ndarray:
-    """P(strong activation | visit) per (cell, unit); NaN where under-sampled."""
-    num_units = strong.shape[-1]
-    strong_counts = np.zeros((num_cells, num_units), dtype=np.float64)
-    np.add.at(strong_counts, cell_index, strong)
-    step_counts = np.bincount(cell_index, minlength=num_cells).astype(np.float64)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        reliability = strong_counts / step_counts[:, None]
-    reliability[step_counts < min_steps_per_cell, :] = np.nan
-    return reliability
 
 
 def _nanmax_over_axis(values: np.ndarray, axis: int) -> np.ndarray:

@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import sys
-
+import numba
 import numpy as np
 from scipy.ndimage import gaussian_filter
 from scipy.sparse import csr_matrix
 
-from placecell_research.numerics.work_blocks import analysis_worker_count, run_over_index_blocks
+from placecell_research.numerics.work_blocks import run_over_index_blocks
 
 from ..numerics.rate_map_kernels import (
     compute_spatial_bin_assignments,
@@ -30,9 +29,6 @@ def circular_shift_step_layout(
         episode_lengths[step_episode][step_order],
         step_within_episode[step_order],
     )
-
-
-_CIRCULAR_SHIFT_GATHER_ELEMENT_BUDGET = 1 << 25
 
 
 def _flat_valid_activity_and_positions(
@@ -72,49 +68,6 @@ def _flat_valid_activity_and_positions(
     return flat_activity, flat_positions
 
 
-def _segment_blocks(segment_bounds: np.ndarray, rows_per_block: int) -> list[tuple[int, int]]:
-    """Group whole bin segments into blocks of at most rows_per_block rows."""
-    blocks: list[tuple[int, int]] = []
-    num_segments = int(segment_bounds.size) - 1
-    block_start = 0
-    for segment_index in range(num_segments):
-        if (
-            segment_index > block_start
-            and segment_bounds[segment_index + 1] - segment_bounds[block_start] > rows_per_block
-        ):
-            blocks.append((block_start, segment_index))
-            block_start = segment_index
-    if block_start < num_segments:
-        blocks.append((block_start, num_segments))
-    return blocks
-
-
-def _log_circular_shift_working_set(
-    *,
-    total_valid_steps: int,
-    num_selected_units: int,
-    activity_bytes: int,
-    max_block_rows: int,
-    num_blocks: int,
-    num_shuffles: int,
-    gather_bytes_per_row: int,
-) -> None:
-    """Estimate gather storage, excluding sparse pointers, rate maps and other working arrays."""
-    workers = analysis_worker_count(num_shuffles)
-    activity_gib = activity_bytes / 1024**3
-    worker_gib = max_block_rows * gather_bytes_per_row / 1024**3
-    print(
-        "[circular_shift_null] "
-        f"valid_steps={total_valid_steps} units={num_selected_units} "
-        f"activity_gib={activity_gib:.2f} "
-        f"block_rows={max_block_rows} blocks={num_blocks} workers={workers} "
-        f"worker_gib={worker_gib:.2f} "
-        f"peak_gib={activity_gib + workers * worker_gib:.2f}",
-        file=sys.stderr,
-        flush=True,
-    )
-
-
 def draw_circular_shift_offsets(
     episode_lengths: np.ndarray,
     rng: np.random.Generator,
@@ -132,6 +85,44 @@ def draw_circular_shift_offsets(
             rng.integers(minimum_shift, episode_length - minimum_shift + 1)
         )
     return offsets
+
+
+@numba.njit(nogil=True)
+def _add_shifted_dense_activity(
+    activity: np.ndarray,
+    linear_bins: np.ndarray,
+    episode_starts: np.ndarray,
+    episode_lengths: np.ndarray,
+    offsets: np.ndarray,
+    activity_sums: np.ndarray,
+) -> None:
+    """Add every step's activity to the bin occupied offsets[episode] steps later."""
+    for episode in range(episode_lengths.size):
+        start, length = episode_starts[episode], episode_lengths[episode]
+        for step in range(length):
+            shifted_bin = linear_bins[start + (step + offsets[episode]) % length]
+            for unit in range(activity.shape[1]):
+                activity_sums[shifted_bin, unit] += activity[start + step, unit]
+
+
+@numba.njit(nogil=True)
+def _add_shifted_sparse_activity(
+    values: np.ndarray,
+    units: np.ndarray,
+    step_bounds: np.ndarray,
+    linear_bins: np.ndarray,
+    episode_starts: np.ndarray,
+    episode_lengths: np.ndarray,
+    offsets: np.ndarray,
+    activity_sums: np.ndarray,
+) -> None:
+    """The dense sum over compressed sparse rows, one row per step."""
+    for episode in range(episode_lengths.size):
+        start, length = episode_starts[episode], episode_lengths[episode]
+        for step in range(length):
+            shifted_bin = linear_bins[start + (step + offsets[episode]) % length]
+            for entry in range(step_bounds[start + step], step_bounds[start + step + 1]):
+                activity_sums[shifted_bin, units[entry]] += values[entry]
 
 
 def circular_shift_spatial_information_null(
@@ -191,81 +182,40 @@ def circular_shift_spatial_information_null(
         occupancy = gaussian_filter(occupancy, sigma=smoothing_sigma)
     safe_occupancy = np.where(occupancy >= min_occupancy, occupancy, np.nan)
 
-    sort_order = np.argsort(linear_bins, kind="stable")
-    occupied_bins, segment_starts = np.unique(linear_bins[sort_order], return_index=True)
-
-    (
-        step_episode,
-        episode_start,
-        episode_length,
-        step_within_episode,
-    ) = circular_shift_step_layout(episode_lengths, sort_order)
-
+    episode_starts = np.cumsum(episode_lengths) - episode_lengths
     rng = np.random.default_rng(rng_seed)
     shuffle_offsets = [
         draw_circular_shift_offsets(episode_lengths, rng, min_shift_fraction)
         for _ in range(num_shuffles)
     ]
-    total_valid_steps = int(flat_activity.shape[0])
-    use_sparse = np.count_nonzero(flat_activity) <= flat_activity.size // 16
-    gather_bytes_per_row = 2 * num_selected_units * 4
-    activity_bytes = flat_activity.nbytes
-    if use_sparse:
-        flat_activity = csr_matrix(flat_activity)
-        activity_bytes = (
-            flat_activity.data.nbytes + flat_activity.indices.nbytes + flat_activity.indptr.nbytes
-        )
-        gather_bytes_per_row = num_selected_units * (4 + 2 * (4 + flat_activity.indices.itemsize))
-    segment_bounds = np.append(segment_starts, total_valid_steps)
-    rows_per_block = max(1, 4 * _CIRCULAR_SHIFT_GATHER_ELEMENT_BUDGET // gather_bytes_per_row)
-    segment_blocks = _segment_blocks(segment_bounds, rows_per_block)
-    max_block_rows = max(
-        (
-            int(segment_bounds[last_segment] - segment_bounds[first_segment])
-            for first_segment, last_segment in segment_blocks
-        ),
-        default=0,
-    )
-    _log_circular_shift_working_set(
-        total_valid_steps=total_valid_steps,
-        num_selected_units=num_selected_units,
-        activity_bytes=activity_bytes,
-        max_block_rows=max_block_rows,
-        num_blocks=len(segment_blocks),
-        num_shuffles=num_shuffles,
-        gather_bytes_per_row=gather_bytes_per_row,
+    sparse_activity = (
+        csr_matrix(flat_activity)
+        if np.count_nonzero(flat_activity) <= flat_activity.size // 16
+        else None
     )
 
     def score_shuffles(shuffle_indices: range) -> None:
-        activity_sums = np.empty((occupied_bins.size, num_selected_units), dtype=np.float32)
+        activity_sums = np.empty((num_bins, num_selected_units), dtype=np.float64)
         for shuffle_index in shuffle_indices:
-            offsets = shuffle_offsets[shuffle_index]
-            for first_segment, last_segment in segment_blocks:
-                block = slice(int(segment_bounds[first_segment]), int(segment_bounds[last_segment]))
-                block_activity = flat_activity[
-                    episode_start[block]
-                    + (
-                        (step_within_episode[block] - offsets[step_episode[block]])
-                        % episode_length[block]
-                    )
-                ]
-                block_activity = (
-                    block_activity.toarray(order="F").T
-                    if use_sparse
-                    else np.ascontiguousarray(block_activity.T)
+            activity_sums.fill(0.0)
+            shift_layout = (
+                linear_bins,
+                episode_starts,
+                episode_lengths,
+                shuffle_offsets[shuffle_index],
+                activity_sums,
+            )
+            if sparse_activity is None:
+                _add_shifted_dense_activity(flat_activity, *shift_layout)
+            else:
+                _add_shifted_sparse_activity(
+                    sparse_activity.data,
+                    sparse_activity.indices,
+                    sparse_activity.indptr,
+                    *shift_layout,
                 )
-                activity_sums[first_segment:last_segment] = np.add.reduceat(
-                    block_activity,
-                    segment_bounds[first_segment:last_segment] - segment_bounds[first_segment],
-                    axis=1,
-                ).T
-                del block_activity
-            activity_maps = np.zeros((num_bins, num_selected_units), dtype=np.float32)
-            activity_maps[occupied_bins] = activity_sums
-            activity_maps = activity_maps.T.reshape(
-                num_selected_units,
-                num_bins_y,
-                num_bins_x,
+            activity_maps = activity_sums.T.astype(np.float32).reshape(
+                num_selected_units, num_bins_y, num_bins_x
             )
             if smoothing_sigma > 0.0:
                 activity_maps = gaussian_filter(
@@ -276,5 +226,5 @@ def circular_shift_spatial_information_null(
                 rate_maps, occupancy
             )
 
-    run_over_index_blocks(num_shuffles, score_shuffles)
+    run_over_index_blocks(num_shuffles, score_shuffles, uses_blas=False)
     return null_scores

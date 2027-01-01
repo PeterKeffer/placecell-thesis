@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import numba
 import numpy as np
 
 from .rate_map_kernels import (
@@ -201,6 +202,23 @@ def unit_chunk_ranges(num_units: int, unit_chunk_size: int) -> list[tuple[int, i
     ]
 
 
+@numba.njit(nogil=True)
+def _accumulate_episode_activity_sums(
+    flat_values: np.ndarray,
+    episode_bin_codes: np.ndarray,
+    start_index: int,
+    stop_index: int,
+    out: np.ndarray,
+) -> None:
+    """Accumulate [chunk_width, num_episode_bins] activity sums in one sequential pass."""
+    num_steps = flat_values.shape[0]
+    width = stop_index - start_index
+    for step in range(num_steps):
+        code = episode_bin_codes[step]
+        for local_unit in range(width):
+            out[local_unit, code] += flat_values[step, start_index + local_unit]
+
+
 def episode_activity_sums(
     statistics: EpisodeBinStatistics,
     start_index: int,
@@ -208,20 +226,15 @@ def episode_activity_sums(
 ) -> np.ndarray:
     """[units, episodes, bins] activity sums for one unit chunk."""
     num_episode_bins = statistics.num_episodes * statistics.num_bins_x * statistics.num_bins_y
-    episode_bin_codes = statistics.episode_bin_codes.astype(np.int64, copy=False)
-    chunk_values = statistics.flat_values[:, start_index:stop_index].astype(
-        np.float32,
-        copy=False,
-    )
+    episode_bin_codes = np.ascontiguousarray(statistics.episode_bin_codes, dtype=np.int64)
     chunk_width = stop_index - start_index
-    flat_codes = (
-        np.arange(chunk_width, dtype=np.int64)[:, None] * num_episode_bins
-        + episode_bin_codes[None, :]
-    )
-    summed = np.bincount(
-        flat_codes.reshape(-1),
-        weights=chunk_values.T.reshape(-1).astype(np.float64, copy=False),
-        minlength=chunk_width * num_episode_bins,
+    summed = np.zeros((chunk_width, num_episode_bins), dtype=np.float64)
+    _accumulate_episode_activity_sums(
+        statistics.flat_values,
+        episode_bin_codes,
+        start_index,
+        stop_index,
+        summed,
     )
     return summed.reshape(
         chunk_width,

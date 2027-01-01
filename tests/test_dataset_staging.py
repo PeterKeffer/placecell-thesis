@@ -172,7 +172,8 @@ def test_create_dataset_archive_refuses_to_overwrite(tmp_path):
     create_dataset_archive(artifact_dir, overwrite=True)
 
 
-def test_publishing_an_encoded_dataset_writes_the_sidecar_archive(tmp_path):
+def test_publishing_an_encoded_dataset_writes_the_sidecar_archive(tmp_path, monkeypatch):
+    monkeypatch.setenv(STAGE_DIR_ENV, str(tmp_path / "stage"))
     artifact_dir = _write_artifact(tmp_path)
 
     archive_path = try_create_dataset_archive(artifact_dir, "encoded_dataset")
@@ -181,15 +182,25 @@ def test_publishing_an_encoded_dataset_writes_the_sidecar_archive(tmp_path):
     assert archive_path.is_file()
 
 
+def test_no_archive_is_written_when_staging_is_off(tmp_path, monkeypatch):
+    monkeypatch.delenv(STAGE_DIR_ENV, raising=False)
+    artifact_dir = _write_artifact(tmp_path)
+
+    assert try_create_dataset_archive(artifact_dir, "encoded_dataset") is None
+    assert not dataset_archive_path(artifact_dir).exists()
+
+
 @pytest.mark.parametrize("artifact_type", ["raw_dataset", "place_model"])
-def test_other_artifact_types_get_no_archive(tmp_path, artifact_type):
+def test_other_artifact_types_get_no_archive(tmp_path, monkeypatch, artifact_type):
+    monkeypatch.setenv(STAGE_DIR_ENV, str(tmp_path / "stage"))
     artifact_dir = _write_artifact(tmp_path)
 
     assert try_create_dataset_archive(artifact_dir, artifact_type) is None
     assert not dataset_archive_path(artifact_dir).exists()
 
 
-def test_existing_archive_is_left_alone(tmp_path):
+def test_existing_archive_is_left_alone(tmp_path, monkeypatch):
+    monkeypatch.setenv(STAGE_DIR_ENV, str(tmp_path / "stage"))
     artifact_dir = _write_artifact(tmp_path)
     archive_path = dataset_archive_path(artifact_dir)
     archive_path.write_bytes(b"placeholder")
@@ -200,6 +211,7 @@ def test_existing_archive_is_left_alone(tmp_path):
 
 def test_archive_failure_warns_instead_of_raising(tmp_path, monkeypatch, capsys):
     """A cache must not break a pipeline: the stage keeps going without a tar."""
+    monkeypatch.setenv(STAGE_DIR_ENV, str(tmp_path / "stage"))
     artifact_dir = _write_artifact(tmp_path)
 
     def _explode(_artifact_dir):

@@ -1,0 +1,30 @@
+encoder:
+  family: gru
+  layer_sizes: [256, 256]
+  head_weight_sparsity: 0.2
+  normalize_codes: false
+predictor:
+  family: gru
+  layer_sizes: [192]
+  normalize_codes: false
+sparsifier:
+  type: kwinners
+  k_fraction: 0.015
+  kwinners_normalize_output: true
+teacher_student:
+  teacher_sees_unmasked: true
+objectives:
+  prediction_cosine:
+    type: prediction_alignment
+  vicreg_encoder:
+    type: vicreg
+    targets: [encoder.place_codes]
+    variance_weight: 5.0
+    covariance_weight: 1.0
+    # A unit-norm code has at most 1 / sqrt(1024) RMS deviation per unit.
+    minimum_std: 0.03
+training:
+  epochs: 128
+  code_dim: 1024
+  num_workers: 8
+  optimizer: adam

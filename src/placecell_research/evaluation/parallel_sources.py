@@ -40,11 +40,18 @@ class SharedArrays:
         view[...] = contiguous
         return spec
 
-    def publish_chunks(self, chunks: list[np.ndarray]) -> SharedArraySpec:
-        """Concatenate chunks along axis 0 straight into a block, skipping the private copy."""
+    def publish_chunks_with_view(
+        self, chunks: list[np.ndarray]
+    ) -> tuple[SharedArraySpec, np.ndarray]:
+        """Concatenate chunks straight into a shared block and return both spec and host view."""
         rows = sum(int(chunk.shape[0]) for chunk in chunks)
         spec, view = self._allocate((rows, *chunks[0].shape[1:]), chunks[0].dtype)
         np.concatenate(chunks, axis=0, out=view)
+        return spec, view
+
+    def publish_chunks(self, chunks: list[np.ndarray]) -> SharedArraySpec:
+        """Concatenate chunks along axis 0 straight into a block, skipping the private copy."""
+        spec, _view = self.publish_chunks_with_view(chunks)
         return spec
 
     def _allocate(self, shape, dtype) -> tuple[SharedArraySpec, np.ndarray]:

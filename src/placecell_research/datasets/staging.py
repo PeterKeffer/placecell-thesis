@@ -118,10 +118,10 @@ def _write_atomically(path: Path, text: str) -> None:
 
 
 def try_create_dataset_archive(artifact_dir: Path, artifact_type: str) -> Path | None:
-    """Write the stage-in sidecar for a freshly published encoded dataset, or give up quietly."""
+    """Write the stage-in sidecar for a new encoded dataset when staging is on, or skip it."""
     artifact_dir = Path(artifact_dir)
     archive_path = dataset_archive_path(artifact_dir)
-    if artifact_type != "encoded_dataset":
+    if artifact_type != "encoded_dataset" or not os.environ.get(STAGE_DIR_ENV, "").strip():
         return None
     if archive_path.exists() or not (artifact_dir / "dataset.zarr").is_dir():
         return None

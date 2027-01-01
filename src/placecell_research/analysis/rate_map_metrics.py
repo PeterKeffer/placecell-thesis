@@ -33,6 +33,7 @@ from .helpers import get_or_compute_rate_maps
 from .occupancy import get_or_compute_episode_bin_statistics
 from .place_cell_quality import get_or_compute_confound_scores
 from .reliability_splits import (
+    _compute_global_unit_thresholds,
     compute_field_traversal_reliability,
     compute_reliability_lift_maps,
     compute_reliability_maps,
@@ -286,6 +287,7 @@ def resolve_rate_map_metric_settings(config: dict) -> RateMapMetricSettings:
 class _ReliabilityPass:
     """The reliability maps before the lift maps, which are computed after the field masks."""
 
+    peak_fraction_thresholds: np.ndarray
     thresholded_maps: np.ndarray
     thresholded_visit_counts: np.ndarray
     quantile_maps: np.ndarray
@@ -309,6 +311,13 @@ def _compute_reliability_pass(
 ) -> _ReliabilityPass:
     """Both thresholded reliability maps plus the one-pass revisit metrics."""
     section_started_at = perf_counter()
+    peak_fraction_thresholds = _compute_global_unit_thresholds(
+        episode_statistics.flat_values,
+        threshold_mode="peak_fraction",
+        threshold_fraction=settings.threshold_fraction,
+        threshold_quantile=settings.threshold_quantile,
+        use_absolute_activations=settings.use_absolute_activations,
+    )
     reliability_maps, visited_episode_counts = compute_reliability_maps(
         analysis_input.representation,
         analysis_input.position_xy,
@@ -321,6 +330,7 @@ def _compute_reliability_pass(
         threshold_quantile=settings.threshold_quantile,
         use_absolute_activations=settings.use_absolute_activations,
         episode_statistics=episode_statistics,
+        precomputed_thresholds=peak_fraction_thresholds,
     )
     record_timing(timing_seconds, "reliability_peak_fraction", section_started_at)
     section_started_at = perf_counter()
@@ -361,6 +371,7 @@ def _compute_reliability_pass(
     )
     record_timing(timing_seconds, "revisit_activity_metrics", section_started_at)
     return _ReliabilityPass(
+        peak_fraction_thresholds=peak_fraction_thresholds,
         thresholded_maps=reliability_maps,
         thresholded_visit_counts=visited_episode_counts,
         quantile_maps=quantile_reliability_maps,
@@ -672,6 +683,7 @@ def _compute_place_field_summaries(
         minimum_traversals=settings.field_traversal_minimum_traversals,
         flat_headings=flat_headings,
         num_heading_sectors=settings.field_traversal_heading_sectors,
+        precomputed_thresholds=reliability.peak_fraction_thresholds,
     )
     core_masks_array = np.stack(core_masks, axis=0).astype(bool, copy=False)
     (
@@ -687,6 +699,7 @@ def _compute_place_field_summaries(
         threshold_quantile=settings.threshold_quantile,
         use_absolute_activations=settings.use_absolute_activations,
         minimum_traversals=settings.field_traversal_minimum_traversals,
+        precomputed_thresholds=reliability.peak_fraction_thresholds,
     )
     record_timing(timing_seconds, "field_traversal_reliability", section_started_at)
     summaries = PlaceFieldSummaries(

@@ -5,6 +5,8 @@ from __future__ import annotations
 import torch
 from torch import Tensor, nn
 
+from placecell_research.acceleration.recurrent import run_native_recurrent, run_recurrent
+
 from .core import ProjectedTemporalBase
 
 
@@ -133,7 +135,7 @@ class GRUSequenceTemporal(ProjectedTemporalBase):
             layer_initial_state = None
             if initial_state is not None:
                 layer_initial_state = initial_state[layer_index].unsqueeze(0)
-            layer_output, hidden = gru_layer(layer_output, layer_initial_state)
+            layer_output, hidden = run_recurrent(gru_layer, layer_output, layer_initial_state)
             next_states.append(hidden.squeeze(0))
             layer_outputs.append(layer_output)
             layer_output = self._apply_dropout(layer_output, layer_index)
@@ -327,7 +329,9 @@ class LSTMSequenceTemporal(ProjectedTemporalBase):
                     hidden_0[layer_index].unsqueeze(0),
                     cell_0[layer_index].unsqueeze(0),
                 )
-            layer_output, (hidden, cell) = lstm_layer(layer_output, layer_initial_state)
+            layer_output, (hidden, cell) = run_recurrent(
+                lstm_layer, layer_output, layer_initial_state
+            )
             next_hidden.append(hidden.squeeze(0))
             next_cell.append(cell.squeeze(0))
             layer_outputs.append(layer_output)
@@ -365,7 +369,9 @@ class LSTMSequenceTemporal(ProjectedTemporalBase):
                     previous_hidden.unsqueeze(0),
                     previous_cell.unsqueeze(0),
                 )
-            layer_output, (hidden, cell) = lstm_layer(layer_output, layer_initial_state)
+            layer_output, (hidden, cell) = run_native_recurrent(
+                lstm_layer, layer_output, layer_initial_state
+            )
             layer_output = self.recurrent_activation(layer_output)
             hidden = self.recurrent_activation(hidden)
             new_hidden = hidden.squeeze(0)

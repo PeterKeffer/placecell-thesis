@@ -29,7 +29,7 @@ Package versions are pinned to the tested set in constraints.txt.
   --env NAME          environment name (default: $PLACECELL_ENV_NAME or placecell)
   --gpu MODE          auto, cuda or cpu (auto: cuda on Linux with nvidia-smi or sbatch,
                       cpu elsewhere; macOS always uses the default build with MPS)
-  --torch-index URL   pip index for torch, e.g. https://download.pytorch.org/whl/cu128
+  --torch-index URL   pip index for torch, e.g. https://download.pytorch.org/whl/cu132
   --no-doctor         skip the final pc doctor check
   --dry-run           print every step without running it
   -h, --help          this help

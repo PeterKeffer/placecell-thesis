@@ -6,14 +6,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import matplotlib.pyplot as plt
+import numba
 import numpy as np
-from matplotlib import colors
-from mpl_toolkits.axes_grid1.inset_locator import inset_axes
 
-from ..numerics.rate_map_kernels import (
-    compute_spatial_bin_assignments,
-    scatter_add_over_units,
-)
+from ..figure_style import CLAY, GRID, MUTED, TEAL
+from ..numerics.rate_map_kernels import compute_spatial_bin_assignments, every_step_valid
+from ..numerics.work_blocks import run_over_index_blocks
 from .base import AnalysisInput, AnalysisResult
 from .figures import save_figure
 from .helpers import (
@@ -22,15 +20,15 @@ from .helpers import (
 )
 from .rate_map_rendering import draw_unit_rate_map
 from .world_overlay import (
-    draw_landmarks_on_axis,
-    draw_world_segments_on_axis,
-    finalize_arena_axis,
+    WorldOverlay,
+    heading_on_map,
     overlay_bounds,
     resolve_world_overlay,
 )
 
 _EPS = 1e-9
 _TWO_PI = 2.0 * np.pi
+_UNITS_PER_ROW = 4
 
 
 @dataclass(slots=True)
@@ -45,14 +43,11 @@ class HeadingRateMapOverlayMetrics:
     activation_corridor_deg: np.ndarray
     peak_to_mean: np.ndarray
     heading_support_fraction: np.ndarray
-    local_preferred_heading: np.ndarray
-    local_selectivity: np.ndarray
-    local_support_fraction: np.ndarray
 
 
 @dataclass(slots=True)
 class HeadingRateMapOverlayModule:
-    """Render rate map, local heading overlay, and heading tuning curve per unit."""
+    """Render each unit's rate map above its in-field tuning to facing direction."""
 
     name: str = "heading_rate_map_overlay"
     cost_tier: str = "standard"
@@ -110,6 +105,9 @@ class HeadingRateMapOverlayModule:
             world_overlay=world_overlay,
             overlay=overlay,
             unit_indices=ranked_units,
+            field_threshold_fraction=float(
+                config["heading_rate_map_overlay_field_threshold_fraction"]
+            ),
             page_size=int(config.get("heading_rate_map_overlay_page_size", 8)),
             render_dpi=int(config["heading_rate_map_overlay_render_dpi"]),
         )
@@ -141,6 +139,30 @@ class HeadingRateMapOverlayModule:
         )
 
 
+@numba.njit(nogil=True)
+def _accumulate_heading_overlay_counts(
+    codes: np.ndarray,
+    combined_bins: np.ndarray,
+    active_threshold: float,
+    unit_start: int,
+    unit_stop: int,
+    combined_activity: np.ndarray,
+    combined_fired: np.ndarray,
+) -> None:
+    """Accumulate clipped activity and firing counts per (spatial*heading bin, unit)."""
+    num_steps = codes.shape[0]
+    for step in range(num_steps):
+        bin_index = combined_bins[step]
+        for unit in range(unit_start, unit_stop):
+            value = codes[step, unit]
+            if value > 0.0:
+                combined_activity[bin_index, unit] += value
+                if value > active_threshold:
+                    combined_fired[bin_index, unit] += 1.0
+            elif 0.0 > active_threshold:
+                combined_fired[bin_index, unit] += 1.0
+
+
 def _compute_heading_rate_map_overlay_metrics(
     analysis_input: AnalysisInput,
     *,
@@ -154,20 +176,22 @@ def _compute_heading_rate_map_overlay_metrics(
     min_heading_occupancy = int(
         config.get("heading_rate_map_overlay_min_occupancy_per_heading_bin", 5)
     )
-    empty = _empty_metrics(num_units, num_bins_y, num_bins_x, num_heading_bins)
+    empty = _empty_metrics(num_units, num_heading_bins)
     if analysis_input.heading is None:
         return empty
 
-    valid_flat = analysis_input.valid_mask.reshape(-1).astype(bool, copy=False)
-    codes = analysis_input.representation.reshape(-1, num_units)[valid_flat]
-    positions = analysis_input.position_xy.reshape(-1, 2)[valid_flat]
-    headings = analysis_input.heading.reshape(-1)[valid_flat]
+    codes = analysis_input.representation.reshape(-1, num_units)
+    positions = analysis_input.position_xy.reshape(-1, 2)
+    headings = heading_on_map(
+        analysis_input.heading.reshape(-1), analysis_input.metadata.get("env_id")
+    )
+    if not every_step_valid(analysis_input.valid_mask):
+        valid_flat = analysis_input.valid_mask.reshape(-1).astype(bool, copy=False)
+        codes, positions, headings = codes[valid_flat], positions[valid_flat], headings[valid_flat]
     if codes.shape[0] == 0:
         return empty
 
-    rates = np.clip(codes, 0.0, None).astype(np.float64)
     active_threshold = float(config["heading_rate_map_overlay_active_threshold"])
-    fired = (rates > active_threshold).astype(np.float64)
     field_threshold_fraction = float(config["heading_rate_map_overlay_field_threshold_fraction"])
     heading_bins = (
         np.floor((headings % _TWO_PI) / (_TWO_PI / num_heading_bins)).astype(int)
@@ -180,21 +204,34 @@ def _compute_heading_rate_map_overlay_metrics(
         bounds=bounds,
     )
     num_spatial_bins = num_bins_x * num_bins_y
-    combined_bins = spatial_bins * num_heading_bins + heading_bins
+    num_combined = num_spatial_bins * num_heading_bins
+    combined_bins = np.ascontiguousarray(
+        spatial_bins * num_heading_bins + heading_bins, dtype=np.int64
+    )
     combined_occupancy = (
-        np.bincount(combined_bins, minlength=num_spatial_bins * num_heading_bins)
+        np.bincount(combined_bins, minlength=num_combined)
         .astype(np.float64)
         .reshape(num_spatial_bins, num_heading_bins)
     )
-    combined_activity = scatter_add_over_units(
-        combined_bins, rates, num_spatial_bins * num_heading_bins
-    ).reshape(num_spatial_bins, num_heading_bins, num_units)
-    combined_fired = scatter_add_over_units(
-        combined_bins, fired, num_spatial_bins * num_heading_bins
-    ).reshape(num_spatial_bins, num_heading_bins, num_units)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        local_heading_mean = combined_activity / combined_occupancy[:, :, None]
+    combined_activity_flat = np.zeros((num_combined, num_units), dtype=np.float64)
+    combined_fired_flat = np.zeros((num_combined, num_units), dtype=np.float64)
 
+    def accumulate_unit_block(unit_range: range) -> None:
+        _accumulate_heading_overlay_counts(
+            codes,
+            combined_bins,
+            active_threshold,
+            unit_range.start,
+            unit_range.stop,
+            combined_activity_flat,
+            combined_fired_flat,
+        )
+
+    run_over_index_blocks(num_units, accumulate_unit_block)
+    combined_activity = combined_activity_flat.reshape(
+        num_spatial_bins, num_heading_bins, num_units
+    )
+    combined_fired = combined_fired_flat.reshape(num_spatial_bins, num_heading_bins, num_units)
     spatial_occupancy = combined_occupancy.sum(axis=1)
     with np.errstate(divide="ignore", invalid="ignore"):
         spatial_mean = combined_activity.sum(axis=1) / spatial_occupancy[:, None]
@@ -262,30 +299,10 @@ def _compute_heading_rate_map_overlay_metrics(
         out.heading_support_fraction[unit_index] = float(
             np.count_nonzero(valid_heading) / num_heading_bins
         )
-
-        for spatial_bin in range(num_spatial_bins):
-            local_support = combined_occupancy[spatial_bin] >= float(min_heading_occupancy)
-            local_rates = local_heading_mean[spatial_bin, :, unit_index]
-            valid_local = local_support & np.isfinite(local_rates)
-            y_index, x_index = divmod(spatial_bin, num_bins_x)
-            out.local_support_fraction[unit_index, y_index, x_index] = float(
-                np.count_nonzero(valid_local) / num_heading_bins
-            )
-            if np.count_nonzero(valid_local) < 2 or float(local_rates[valid_local].sum()) <= _EPS:
-                continue
-            local_vector = np.sum(local_rates[valid_local] * heading_vectors[valid_local]) / float(
-                local_rates[valid_local].sum()
-            )
-            out.local_preferred_heading[unit_index, y_index, x_index] = float(
-                np.angle(local_vector)
-            )
-            out.local_selectivity[unit_index, y_index, x_index] = float(abs(local_vector))
     return out
 
 
-def _empty_metrics(
-    num_units: int, num_bins_y: int, num_bins_x: int, num_heading_bins: int
-) -> HeadingRateMapOverlayMetrics:
+def _empty_metrics(num_units: int, num_heading_bins: int) -> HeadingRateMapOverlayMetrics:
     nan_units = np.full(num_units, np.nan, dtype=np.float32)
     return HeadingRateMapOverlayMetrics(
         heading_bin_rates=np.full((num_units, num_heading_bins), np.nan, dtype=np.float32),
@@ -298,11 +315,6 @@ def _empty_metrics(
         activation_corridor_deg=nan_units.copy(),
         peak_to_mean=nan_units.copy(),
         heading_support_fraction=nan_units.copy(),
-        local_preferred_heading=np.full(
-            (num_units, num_bins_y, num_bins_x), np.nan, dtype=np.float32
-        ),
-        local_selectivity=np.zeros((num_units, num_bins_y, num_bins_x), dtype=np.float32),
-        local_support_fraction=np.zeros((num_units, num_bins_y, num_bins_x), dtype=np.float32),
     )
 
 
@@ -312,9 +324,10 @@ def _render_pages(
     analysis_input: AnalysisInput,
     rate_maps: np.ndarray,
     bounds: tuple[tuple[float, float], tuple[float, float]],
-    world_overlay,
+    world_overlay: WorldOverlay | None,
     overlay: HeadingRateMapOverlayMetrics,
     unit_indices: np.ndarray,
+    field_threshold_fraction: float,
     page_size: int,
     render_dpi: int,
 ) -> dict[str, Path]:
@@ -323,22 +336,40 @@ def _render_pages(
     page_size = max(1, int(page_size))
     for page_index, start in enumerate(range(0, unit_indices.size, page_size)):
         page_units = unit_indices[start : start + page_size]
-        figure, axes = plt.subplots(
-            len(page_units), 3, figsize=(12.2, max(3.1, 3.0 * len(page_units))), squeeze=False
-        )
+        rows = int(np.ceil(len(page_units) / _UNITS_PER_ROW))
+        figure = plt.figure(figsize=(12.0, 0.8 + 5.4 * rows), constrained_layout=True)
         figure.suptitle(
-            "Heading / rate-map overlay — "
+            f"Where each unit responds, and facing which way: "
             f"{analysis_input.source_name.replace('_', ' ').replace('.', ' ')} "
-            f"({analysis_input.split_name})",
+            f"({analysis_input.split_name})\n",
             fontsize=13,
         )
-        for row, unit_index in enumerate(page_units.astype(int, copy=False)):
-            _draw_unit_row(
-                axes[row], unit_index, rate_maps[unit_index], bounds, world_overlay, overlay
-            )
-        figure.subplots_adjust(
-            left=0.055, right=0.985, bottom=0.075, top=0.92, wspace=0.28, hspace=0.36
+        figure.supxlabel(
+            f"Maps: activity relative to the unit's peak, outlined at "
+            f"{100.0 * field_threshold_fraction:.0f}% of it. "
+            "Circles: mean activity inside the outline per facing direction, relative to the best "
+            "one;\ngaps were sampled too rarely. Red bar: preferred direction, reaching the rim "
+            "at strength 1.",
+            fontsize=8.5,
+            color=MUTED,
         )
+        grid = figure.add_gridspec(2 * rows, _UNITS_PER_ROW, height_ratios=[1.45, 1.0] * rows)
+        for position, unit_index in enumerate(page_units.astype(int, copy=False)):
+            row, column = divmod(position, _UNITS_PER_ROW)
+            map_axis = figure.add_subplot(grid[2 * row, column])
+            draw_unit_rate_map(
+                map_axis, rate_maps[unit_index], bounds=bounds, world_overlay=world_overlay
+            )
+            _draw_field_outline(
+                map_axis, rate_maps[unit_index], bounds, threshold_fraction=field_threshold_fraction
+            )
+            map_axis.set_title(f"Unit {unit_index}", fontsize=10, loc="left", fontweight="bold")
+            _draw_heading_tuning(
+                figure.add_subplot(grid[2 * row + 1, column], projection="polar"),
+                unit_index,
+                overlay,
+                y_down=world_overlay is not None and world_overlay.y_down,
+            )
         path = (
             output_dir / f"heading_rate_map_overlay__{analysis_input.source_name}"
             f"__{analysis_input.split_name}__{start}_{start + len(page_units)}.png"
@@ -349,206 +380,71 @@ def _render_pages(
     return figures
 
 
-def _draw_unit_row(
-    axes: np.ndarray,
+def _draw_heading_tuning(
+    axis: plt.PolarAxes,
     unit_index: int,
-    rate_map: np.ndarray,
-    bounds: tuple[tuple[float, float], tuple[float, float]],
-    world_overlay,
     overlay: HeadingRateMapOverlayMetrics,
+    *,
+    y_down: bool,
 ) -> None:
-    extent = (bounds[0][0], bounds[0][1], bounds[1][0], bounds[1][1])
-    values = np.nan_to_num(rate_map, nan=0.0, posinf=0.0, neginf=0.0)
-    vmax = max(float(values.max()), 1e-6)
-    norm = colors.PowerNorm(gamma=0.7, vmin=0.0, vmax=vmax)
-
-    draw_unit_rate_map(axes[0], rate_map, bounds=bounds, world_overlay=world_overlay)
-    _draw_contour(axes[0], values, bounds, color="#333333")
-    axes[0].set_title(f"unit {unit_index} rate map", fontsize=9)
-
-    axes[1].imshow(
-        values, origin="lower", extent=extent, cmap="gray_r", norm=norm, interpolation="nearest"
-    )
-    _draw_contour(axes[1], values, bounds, color="#E24A33")
-    heading_caption = (
-        f"corridor {_fmt_deg(overlay.activation_corridor_deg[unit_index])}"
-        f"   ·   peak/mean {_fmt(overlay.peak_to_mean[unit_index])}×"
-        f"   ·   R {_fmt(overlay.heading_vector_length[unit_index])}"
-        f"   ·   support {_fmt_pct(overlay.heading_support_fraction[unit_index])}"
-    )
-    _style_spatial_axis(axes[1], bounds, world_overlay, x_label=heading_caption, y_label="")
-    axes[1].set_title("rate map + local heading", fontsize=9)
-
-    local_heading = overlay.local_preferred_heading[unit_index]
-    local_selectivity = overlay.local_selectivity[unit_index]
-    local_support = overlay.local_support_fraction[unit_index]
-    y_count, x_count = local_heading.shape
-    xs = (
-        np.linspace(bounds[0][0], bounds[0][1], x_count, endpoint=False)
-        + (bounds[0][1] - bounds[0][0]) / max(1, x_count) * 0.5
-    )
-    ys = (
-        np.linspace(bounds[1][0], bounds[1][1], y_count, endpoint=False)
-        + (bounds[1][1] - bounds[1][0]) / max(1, y_count) * 0.5
-    )
-    grid_x, grid_y = np.meshgrid(xs, ys)
-    arrow_mask = np.isfinite(local_heading) & (local_selectivity > 0.05) & (local_support >= 0.25)
-    if np.any(arrow_mask):
-        axes[1].quiver(
-            grid_x[arrow_mask],
-            grid_y[arrow_mask],
-            np.cos(local_heading[arrow_mask]) * local_selectivity[arrow_mask],
-            np.sin(local_heading[arrow_mask]) * local_selectivity[arrow_mask],
-            local_selectivity[arrow_mask],
-            cmap="viridis",
-            clim=(0.0, 1.0),
-            angles="xy",
-            scale_units="xy",
-            scale=7.0,
-            width=0.006,
-            headwidth=4.0,
-            headlength=5.0,
-            zorder=4,
-        )
-    _draw_rose(
-        inset_axes(
-            axes[1],
-            width="100%",
-            height="100%",
-            loc="lower left",
-            bbox_to_anchor=(1.0, 0.66, 0.28, 0.28),
-            bbox_transform=axes[1].transAxes,
-            borderpad=0.0,
-            axes_class=plt.PolarAxes,
-        ),
-        unit_index,
-        overlay,
-        compact=True,
-    )
-    _draw_curve(axes[2], unit_index, overlay)
-
-
-def _draw_curve(axis: plt.Axes, unit_index: int, overlay: HeadingRateMapOverlayMetrics) -> None:
+    """In-field activity per facing direction, oriented like the map above it."""
     normalized_rates, valid = _normalized_heading_rates(overlay, unit_index)
-    degrees = (
-        (np.arange(normalized_rates.size, dtype=np.float64) + 0.5) * 360.0 / normalized_rates.size
-    )
-
-    occupancy = np.asarray(overlay.heading_bin_field_occupancy[unit_index], dtype=np.float64)
-    occupancy_axis = axis.twinx()
-    occupancy_axis.fill_between(
-        degrees, 0.0, occupancy, step="mid", color="#C9C9C9", alpha=0.5, linewidth=0.0, zorder=0
-    )
-    occupancy_axis.set_ylim(0.0, max(float(occupancy.max()) * 1.15, 1.0))
-    occupancy_axis.set_ylabel("in-field samples / bin", fontsize=7, color="#9A9A9A")
-    occupancy_axis.tick_params(axis="y", labelsize=6, colors="#9A9A9A", length=2.0)
-    occupancy_axis.spines["top"].set_visible(False)
-    occupancy_axis.spines["right"].set_color("#C9C9C9")
-
-    axis.plot(degrees[valid], normalized_rates[valid], color="#2B6CB0", linewidth=1.9, zorder=3)
+    bin_indices = np.arange(normalized_rates.size + 1)
+    angles = (bin_indices + 0.5) * _TWO_PI / normalized_rates.size
+    closed_rates = np.where(valid, normalized_rates, np.nan)[bin_indices % normalized_rates.size]
     axis.fill_between(
-        degrees,
-        0.0,
-        normalized_rates,
-        where=valid & (normalized_rates >= 0.5),
-        color="#2B6CB0",
-        alpha=0.22,
-        zorder=2,
+        angles, 0.0, closed_rates, where=np.isfinite(closed_rates), color=TEAL, alpha=0.25, lw=0
     )
-    axis.axhline(0.5, color="#666666", linewidth=0.8, linestyle=":", zorder=1)
-    if _has_preferred_heading(overlay, unit_index):
-        axis.axvline(
-            (float(np.degrees(overlay.preferred_heading_rad[unit_index])) + 360.0) % 360.0,
-            color="#F46D43",
-            linewidth=1.8,
-            zorder=3,
-        )
-    axis.set(
-        xlim=(0, 360),
-        ylim=(0, 1.05),
-        title="in-field heading rate",
-        xlabel="heading angle (deg)",
-        ylabel="normalized rate",
-    )
-    axis.tick_params(labelsize=7)
-    axis.spines["top"].set_visible(False)
-    axis.spines["right"].set_visible(False)
-    axis.set_zorder(occupancy_axis.get_zorder() + 1)
-    axis.patch.set_visible(False)
-
-
-def _draw_rose(
-    axis: plt.Axes, unit_index: int, overlay: HeadingRateMapOverlayMetrics, *, compact: bool
-) -> None:
-    normalized_rates, valid = _normalized_heading_rates(overlay, unit_index)
-    centers = (
-        (np.arange(normalized_rates.size, dtype=np.float64) + 0.5) * _TWO_PI / normalized_rates.size
-    )
-    colors_by_bin = [
-        "#2b8cbe" if valid[i] and normalized_rates[i] >= 0.5 else "#d8e8f2"
-        for i in range(normalized_rates.size)
-    ]
-    axis.set_theta_zero_location("E")
-    axis.set_theta_direction(1)
-    axis.bar(
-        centers[valid],
-        normalized_rates[valid],
-        width=_TWO_PI / normalized_rates.size * 0.9,
-        color=[colors_by_bin[i] for i in np.flatnonzero(valid)],
-        edgecolor="white",
-        linewidth=0.5,
-        alpha=0.95,
-    )
+    axis.plot(angles, closed_rates, color=TEAL, linewidth=1.8)
     if _has_preferred_heading(overlay, unit_index):
         preferred = overlay.preferred_heading_rad[unit_index]
-        axis.plot([preferred, preferred], [0.0, 1.05], color="#f46d43", linewidth=1.8)
-    axis.set_ylim(0.0, 1.05)
-    axis.set_yticks([] if compact else [0.5, 1.0])
-    axis.set_xticks([] if compact else np.deg2rad([0, 90, 180, 270]))
-    axis.grid(color="#999999", alpha=0.25)
-
-
-def _style_spatial_axis(
-    axis: plt.Axes,
-    bounds: tuple[tuple[float, float], tuple[float, float]],
-    world_overlay,
-    *,
-    x_label: str,
-    y_label: str,
-) -> None:
-    finalize_arena_axis(axis, x_bounds=bounds[0], y_bounds=bounds[1], world_overlay=world_overlay)
-    axis.grid(False)
-    axis.spines["top"].set_visible(False)
-    axis.spines["right"].set_visible(False)
-    axis.set_xlabel(x_label, fontsize=8)
-    axis.set_ylabel(y_label, fontsize=8)
-    axis.tick_params(labelsize=7)
-    if world_overlay is not None:
-        draw_world_segments_on_axis(
-            axis, world_overlay.segments, line_color="#d9d9d9", line_width=0.8
+        axis.plot(
+            [preferred, preferred],
+            [0.0, overlay.heading_vector_length[unit_index]],
+            color=CLAY,
+            linewidth=2.8,
+            solid_capstyle="round",
         )
-        draw_landmarks_on_axis(axis, world_overlay, marker_size=10.0)
+    axis.set_theta_direction(-1 if y_down else 1)
+    axis.set_ylim(0.0, 1.0)
+    axis.set_yticks([0.5, 1.0], [])
+    axis.set_xticks(
+        np.arange(4) * np.pi / 2.0, ["E", "S", "W", "N"] if y_down else ["E", "N", "W", "S"]
+    )
+    axis.tick_params(labelsize=8, labelcolor=MUTED, pad=-2)
+    axis.grid(color=GRID, linewidth=0.7)
+    axis.spines["polar"].set_visible(False)
+    axis.set_xlabel(
+        f"corridor {_fmt_deg(overlay.activation_corridor_deg[unit_index])}"
+        f"  ·  strength {_fmt(overlay.heading_vector_length[unit_index])}"
+        f"  ·  sampled {_fmt_pct(overlay.heading_support_fraction[unit_index])}",
+        fontsize=8,
+        color=MUTED,
+    )
 
 
-def _draw_contour(
+def _draw_field_outline(
     axis: plt.Axes,
-    values: np.ndarray,
+    rate_map: np.ndarray,
     bounds: tuple[tuple[float, float], tuple[float, float]],
     *,
-    color: str,
+    threshold_fraction: float,
 ) -> None:
-    peak = float(values.max()) if values.size else 0.0
+    values = np.nan_to_num(rate_map, nan=0.0, posinf=0.0, neginf=0.0)
+    peak = float(values.max())
     if peak <= _EPS:
         return
-    xs = (
-        np.linspace(bounds[0][0], bounds[0][1], values.shape[1], endpoint=False)
-        + (bounds[0][1] - bounds[0][0]) / max(1, values.shape[1]) * 0.5
+    (x_low, x_high), (y_low, y_high) = bounds
+    num_bins_y, num_bins_x = values.shape
+    axis.contour(
+        x_low + (np.arange(num_bins_x) + 0.5) * (x_high - x_low) / num_bins_x,
+        y_low + (np.arange(num_bins_y) + 0.5) * (y_high - y_low) / num_bins_y,
+        values,
+        levels=[threshold_fraction * peak],
+        colors=CLAY,
+        linewidths=0.9,
+        zorder=3,
     )
-    ys = (
-        np.linspace(bounds[1][0], bounds[1][1], values.shape[0], endpoint=False)
-        + (bounds[1][1] - bounds[1][0]) / max(1, values.shape[0]) * 0.5
-    )
-    axis.contour(xs, ys, values, levels=[0.5 * peak], colors=color, linewidths=1.0, zorder=3)
 
 
 def _rank_units(rate_maps: np.ndarray, activation_corridor_deg: np.ndarray) -> np.ndarray:

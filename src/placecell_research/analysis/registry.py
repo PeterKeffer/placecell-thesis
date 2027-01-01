@@ -68,6 +68,8 @@ from .sr_oracle import SuccessorOracleComparisonModule
 from .successor_return import SuccessorReturnComparisonModule
 from .timing import log_timing, log_timing_line, with_deferred_module_timing_logs
 from .topology_umap import (
+    TopologyAnchorMapPooledModule,
+    TopologyAnchorMapStepsModule,
     TopologyIsomapPooledModule,
     TopologyMDSPooledModule,
     TopologyUMAPPooledModule,
@@ -124,6 +126,8 @@ ANALYSIS_MODULES = {
     "topology_umap_pooled": TopologyUMAPPooledModule,
     "topology_mds_pooled": TopologyMDSPooledModule,
     "topology_isomap_pooled": TopologyIsomapPooledModule,
+    "topology_anchormap_steps": TopologyAnchorMapStepsModule,
+    "topology_anchormap_pooled": TopologyAnchorMapPooledModule,
     "neighborhood_preservation": NeighborhoodPreservationModule,
     "transition_geometry_graph": TransitionGeometryGraphModule,
     "transition_geometry_alignment": TransitionGeometryAlignmentModule,

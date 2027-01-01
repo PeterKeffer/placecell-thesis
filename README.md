@@ -84,6 +84,11 @@ pc doctor
 `<prefix>/setup_tmp`, and prints the exact activation command. `pc doctor` verifies Python,
 PyTorch/JAX devices, one MiniWorld frame, one museum frame, and write access.
 
+The pinned setup uses PyTorch 2.16.0 on CPU, CUDA and MPS.
+
+On Apple Silicon, the pinned `faiss-cpu` wheel requires macOS 15 or newer. For the optional
+ResNet backbone, install torchvision with `python -m pip install torchvision -c constraints.txt`.
+
 > **Rendering notes:** MiniWorld (WallGap) needs an OpenGL context—NVIDIA EGL or software Mesa on
 > Linux, an awake display on macOS (`caffeinate -u -t 5 && caffeinate -d -i pc ...`), or WSL2 on
 > Windows. JAXenstein (museum) renders in JAX and needs no display.
@@ -114,6 +119,9 @@ laptop) to test multiple conditions, or omit `--only` to exercise all 154 smoke 
   `pc inspect-config -c <config>` and override any field with `-o key=value`.
 - **Tags & devices:** `--place-tag <name>` registers a trained model for later `tag:<name>`
   references. Each stage resolves its own `device` (`auto` picks CUDA → MPS → CPU).
+- **Optional GPU training.** Keep `spatial_model.training.acceleration=native` for reproduction.
+  [Benchmark the MPS and CUDA modes](docs/training_acceleration.md) on synthetic batches before
+  choosing one for a new run.
 
 ## Reproducing the thesis
 
@@ -327,13 +335,14 @@ src/placecell_research/
   stages/ envs/ collection/   pipeline stages, MiniWorld WallGap, JAXenstein museum, collectors
   datasets/ vision/           Zarr I/O, splits, staging, convolutional autoencoder
   spatial_model/ objectives/  encoder, predictor, sparsifiers, EMA teacher, losses
+  acceleration/                optional Metal and CUDA recurrent kernels
   training/ evaluation/       training loop, checkpointing, inference, decoders
   analysis/ numerics/         pc analyze modules and rate-map/geometry kernels
   measures/ downstream/       pc measures, pc summarize, RL navigation agents
   studies/ artifacts/ tracking/  sweeps, curricula, artifact registry, run records
 minimal/place_cells.py      self-contained one-file baseline and pipeline
 docs/                       local, hpc3, and generic SLURM setup guides
-scripts/                    setup_env.sh and SLURM/site environment scripts
+scripts/                    environment setup, SLURM scripts and training benchmark
 tests/                      pytest suite
 CITATION.cff                machine-readable thesis citation metadata
 .github/workflows/ci.yml    GitHub Actions ruff + pytest workflow

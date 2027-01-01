@@ -14,6 +14,7 @@ from placecell_research.analysis.place_field_overlay import (
     _frame_step_indices,
     _kwinners_k_from_fraction,
     _normalize_fields,
+    _OverlayFrameRenderer,
 )
 
 
@@ -267,3 +268,39 @@ def test_place_field_overlay_kwinners_sparsifies_dense_codes(
 
     assert result.metrics["active_selection_k"] == 4.0
     assert result.metrics["max_active_cells_in_frame"] == 4.0
+
+
+def _renderer(positions: np.ndarray, headings: np.ndarray) -> _OverlayFrameRenderer:
+    return _OverlayFrameRenderer(
+        first_composite=np.zeros((4, 4, 3), dtype=np.float32),
+        extent=(0.0, 1.0, 0.0, 1.0),
+        positions=positions,
+        headings=headings,
+        world_overlay=None,
+        source_name="encoder",
+        split_name="test",
+        total_steps=len(positions),
+    )
+
+
+def _render(renderer: _OverlayFrameRenderer, step: int) -> np.ndarray:
+    return renderer.render(
+        composite_image=np.zeros((4, 4, 3), dtype=np.float32),
+        current_index=step,
+        active_unit_indices=np.array([], dtype=np.int64),
+        active_colors=np.zeros((0, 3), dtype=np.float32),
+    )
+
+
+def test_reused_figure_draws_the_same_frame_as_a_fresh_one() -> None:
+    positions = np.array([[0.2, 0.2], [0.5, 0.5], [0.8, 0.3]])
+    headings = np.array([0.0, 1.5, 3.0])
+    reused = _renderer(positions, headings)
+    fresh = _renderer(positions, headings)
+    try:
+        _render(reused, 0)
+        _render(reused, 1)
+        np.testing.assert_array_equal(_render(reused, 2), _render(fresh, 2))
+    finally:
+        reused.close()
+        fresh.close()

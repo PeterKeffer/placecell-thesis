@@ -11,6 +11,8 @@ from typing import Any
 import numpy as np
 import zarr
 
+from placecell_research.datasets.zarr_io import _default_compressor
+
 MANIFEST_NAME = "representations.json"
 _STORE_NAME = "representations.zarr"
 _SOURCE_GROUP = "sources"
@@ -55,12 +57,14 @@ def write_representation_batches(
             for name, value in contents.items()
         }
         if offset == 0:
+            compressor = _default_compressor()
             for (group, name), value in values.items():
                 arrays[group, name] = split.require_group(group).create_dataset(
                     name,
                     shape=(episode_count, *value.shape[1:]),
                     dtype=value.dtype,
                     chunks=(batch_rows, *value.shape[1:]),
+                    compressor=compressor,
                 )
         if values.keys() != arrays.keys():
             raise ValueError("Representation sources or metadata changed between batches.")
